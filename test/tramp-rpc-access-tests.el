@@ -20,12 +20,11 @@
 (ert-deftest tramp-rpc-mock-test-access-predicates-use-kernel ()
   "Predicates ask the kernel, never consulting cached permissions or groups."
   :tags '(:permissions)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((remote-file-name-inhibit-cache t)
         (tramp-cache-data (make-hash-table :test 'equal))
         (filename "/rpc:mockhost:/testdir")
         calls)
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc-magit--file-exists-p)
                (lambda (_) (ert-fail "Full cache inhibition must bypass markers")))
               ((symbol-function 'tramp-rpc--call-file-stat)
@@ -50,13 +49,12 @@
 (ert-deftest tramp-rpc-mock-test-access-errors-and-writable-parent ()
   "Writable predicates request the server-side parent check in one RPC."
   :tags '(:permissions)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((remote-file-name-inhibit-cache t)
         (tramp-cache-data (make-hash-table :test 'equal))
         (errno 2)
         (filename "/rpc:mockhost:/parent/missing")
         calls)
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc-magit--file-exists-p)
                (lambda (_) 'not-cached))
               ((symbol-function 'tramp-rpc--call)
@@ -77,7 +75,7 @@
         (should (= 1 (length calls)))
         (should-not (tramp-rpc-handle-file-readable-p filename))
         (should-not (nth 2 (car calls)))))
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc--call)
                (lambda (&rest _)
                  (signal 'remote-file-error '("Transport disconnected")))))
@@ -87,12 +85,11 @@
 (ert-deftest tramp-rpc-mock-test-access-response-validation ()
   "Malformed decisions and RPC errors are never cached as permission denials."
   :tags '(:permissions :cache)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((tramp-cache-data (make-hash-table :test 'equal))
         (remote-file-name-inhibit-cache nil)
         (filename "/rpc:mockhost:/invalid-decision")
         (response t))
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc--call) (lambda (&rest _) response)))
       (dolist (bad '(t nil ((errno . -1)) ((errno . "0")) ((errno . 13))
                     ((errno . 13) (message . t))))
@@ -104,7 +101,6 @@
 (ert-deftest tramp-rpc-mock-test-access-unsupported-check-is-not-cached ()
   "Unresolved kernel checks propagate; only resolved decisions are cached."
   :tags '(:permissions :cache)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((tramp-cache-data (make-hash-table :test 'equal))
         (remote-file-name-inhibit-cache nil)
         (filename "/rpc:mockhost:/unsupported-check"))
@@ -113,7 +109,7 @@
                        tramp-rpc-handle-file-executable-p
                        tramp-rpc-handle-file-accessible-directory-p))
       (let ((calls 0))
-        (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+        (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
                   ((symbol-function 'tramp-rpc-magit--file-exists-p)
                    (lambda (_) 'not-cached))
                   ((symbol-function 'tramp-rpc--call)
@@ -131,14 +127,13 @@
 (ert-deftest tramp-rpc-mock-test-access-predicate-cache-policy ()
   "Positive and negative decisions obey expiry, events and connection cleanup."
   :tags '(:permissions :cache)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let* ((filename "/rpc:mockhost:/access-cache")
          (vec (tramp-dissect-file-name filename))
          (tramp-cache-data (make-hash-table :test 'equal))
          (remote-file-name-inhibit-cache 10)
          (allowed t)
          (calls 0))
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc-magit--file-exists-p)
                (lambda (_) 'not-cached))
               ((symbol-function 'tramp-rpc--call)
@@ -167,7 +162,6 @@
 (ert-deftest tramp-rpc-mock-test-access-cache-partitions-routes ()
   "Explicit and hidden hop routes never share access decisions."
   :tags '(:permissions :cache :multi-hop)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (dolist (show-hops '(nil t))
     (let ((tramp-cache-data (make-hash-table :test 'equal))
           (tramp-show-ad-hoc-proxies show-hops)
@@ -176,7 +170,7 @@
           (print-level 2)
           (print-length 3)
           (calls 0))
-      (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+      (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
                 ((symbol-function 'tramp-rpc-magit--file-exists-p)
                  (lambda (_) 'not-cached))
                 ((symbol-function 'tramp-rpc--call)
@@ -212,10 +206,9 @@
 (ert-deftest tramp-rpc-mock-test-access-cache-rejects-invalid-routes ()
   "An invalid proxy route must not become a direct connection or cached answer."
   :tags '(:permissions :cache :multi-hop)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((tramp-cache-data (make-hash-table :test 'equal))
         (tramp-default-proxies-alist '(("^target$" nil "/rpc:target:"))))
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc--call)
                (lambda (&rest _) (ert-fail "Invalid route must not dispatch"))))
       (should-error
@@ -225,12 +218,11 @@
 (ert-deftest tramp-rpc-mock-test-access-cache-preserves-trailing-slash ()
   "A regular file and its directory-only spelling have independent answers."
   :tags '(:permissions :cache)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((tramp-cache-data (make-hash-table :test 'equal))
         (remote-file-name-inhibit-cache nil)
         (filename "/rpc:mockhost:/regular")
         (calls 0))
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc-magit--file-exists-p)
                (lambda (_) 'not-cached))
               ((symbol-function 'tramp-rpc--call)
@@ -252,7 +244,6 @@
 (ert-deftest tramp-rpc-mock-test-access-file-is-fresh ()
   "`access-file' bypasses cached decisions and reports native error classes."
   :tags '(:permissions :cache)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let* ((filename "/rpc:mockhost:/access-fresh")
          (vec (tramp-dissect-file-name filename))
          (tramp-cache-data (make-hash-table :test 'equal))
@@ -262,7 +253,7 @@
     (tramp-set-file-property
      vec "/access-fresh" (tramp-rpc--file-property-key vec "/access-fresh" "r") nil)
     (tramp-set-file-property vec "/access-fresh" "file-exists-p" nil)
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc--call)
                (lambda (_vec method params &optional _connection)
                  (should (equal method "file.access"))
@@ -288,7 +279,6 @@
 (ert-deftest tramp-rpc-mock-test-access-non-essential-and-timeout ()
   "Completion never connects; `access-file' keeps its timeout wrapper."
   :tags '(:permissions :non-essential)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((remote-file-name-inhibit-cache t)
         (non-essential t))
     (cl-letf (((symbol-function 'tramp-connectable-p) #'ignore)
@@ -298,7 +288,7 @@
       (should (eq t (tramp-rpc-handle-file-accessible-directory-p
                      "/rpc:mockhost:/")))))
   (let ((remote-file-name-access-timeout 1))
-    (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+    (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
               ((symbol-function 'tramp-rpc--call)
                (lambda (&rest _) (sleep-for 2) (tramp-rpc-access-test--decision))))
       (let ((err (should-error
@@ -309,10 +299,9 @@
 (ert-deftest tramp-rpc-mock-test-access-file-transport-timeout ()
   "The access timeout interrupts a real RPC wait and releases its pending ID."
   :tags '(:permissions :transport)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (tramp-rpc-mock-test-request--with-connection (process buffer)
     (let ((remote-file-name-access-timeout 1))
-      (cl-letf (((symbol-function 'tramp-connectable-p) (lambda (_) t))
+      (cl-letf (((symbol-function 'tramp-connectable-p) #'always)
                 ((symbol-function 'tramp-rpc--ensure-connection)
                  (lambda (_) connection)))
         ;; This live pipe accepts the request frame but never supplies a reply.
@@ -322,7 +311,6 @@
                     :type 'file-error)))
           (should (string-match-p "Open: Timeout" (error-message-string err))))
         (should (process-live-p process))
-        (should-not (tramp-rpc-connection-pending-ids connection))
         (should (zerop (hash-table-count
                         (tramp-rpc-connection-pending-responses connection))))))))
 
@@ -357,7 +345,6 @@
 (ert-deftest tramp-rpc-mock-test-server-access-matches-native-emacs ()
   "Kernel-backed access matches native Emacs, including links and directories."
   :tags '(:server :permissions)
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (skip-unless (tramp-rpc-mock-test--find-server))
   (unwind-protect
       (progn
@@ -374,7 +361,7 @@
           (set-file-modes child #o777)
           (cl-letf (((symbol-function 'tramp-rpc--call)
                      #'tramp-rpc-access-test--local-call)
-                    ((symbol-function 'tramp-connectable-p) (lambda (_) t))
+                    ((symbol-function 'tramp-connectable-p) #'always)
                     ((symbol-function 'tramp-rpc-magit--file-exists-p)
                      (lambda (_) 'not-cached)))
             (unwind-protect
@@ -424,7 +411,6 @@
   :tags '(:server :permissions :acl)
   ;; The runner supplies subordinate IDs and removes both DAC capabilities.
   (skip-unless (getenv "TRAMP_RPC_ACCESS_TEST_ACL"))
-  (should tramp-rpc-mock-test--tramp-rpc-loaded)
   (should (tramp-rpc-mock-test--find-server))
   (should (executable-find "setfacl"))
   (unwind-protect
@@ -460,7 +446,7 @@
                   vec "file.read" (tramp-rpc--encode-path file))))
             (cl-letf (((symbol-function 'tramp-rpc--call)
                        #'tramp-rpc-access-test--local-call)
-                      ((symbol-function 'tramp-connectable-p) (lambda (_) t))
+                      ((symbol-function 'tramp-connectable-p) #'always)
                       ((symbol-function 'tramp-rpc-magit--file-exists-p)
                        (lambda (_) 'not-cached)))
               (unwind-protect

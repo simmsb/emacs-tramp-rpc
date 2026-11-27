@@ -20,21 +20,23 @@
 ;; - Starting remote processes (pipe and PTY modes)
 ;; - Server-pushed output and exit notifications for pipe and RPC PTY
 ;;   processes (used by LSP, compilation, terminals)
+;; - Unified managed-process tracking with O(1) (transport . pid) lookup
+;;   and O(1) FIFO output/stdin queues
 ;; - PTY process support via direct SSH or RPC
-;; - Terminal resize handling for vterm/eat/shell-mode
+;; - Non-blocking terminal resize handling for vterm/eat/shell-mode
 ;; - Process write queuing and serialization
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'nadvice)
 (require 'msgpack)
 (require 'tramp)
 (require 'tramp-sh)
 (require 'tramp-rpc-protocol)
 (require 'tramp-rpc-connection)
+(require 'tramp-rpc-hops)
 (require 'tramp-rpc-transport)
-
+(require 'tramp-rpc-environment)
 
 ;; Silence byte-compiler warnings for variables defined in vterm
 (defvar vterm-copy-mode)
@@ -45,6 +47,8 @@
 (declare-function tramp-rpc-protocol-signal-description "tramp-rpc-protocol"
                   (signal &optional os))
 (declare-function tramp-rpc--cached-system-info "tramp-rpc-transport" (vec))
+(declare-function tramp-rpc--process-directory "tramp-rpc-transport" (localname))
+(declare-function tramp-rpc--sudo-ssh-user "tramp-rpc-transport" (vec))
 
 ;; ============================================================================
 ;; Process tracking state
@@ -62,17 +66,17 @@ unexpected failures remain visible in TRAMP-RPC debug output."
                         ',(car body) (error-message-string err))
       nil)))
 
-(defun tramp-rpc--native-call (function &rest args)
-  "Call FUNCTION with ARGS, bypassing all of its advice for this call only.
-Local relays carry RPC ownership, so tramp-rpc's own writes to them would
-otherwise be routed to the remote process.  A blocked call can run filters
-and timers; bypassing advice per call, rather than dynamically suppressing
-routing, keeps their nested process calls routed."
-  (apply (advice--cd*r (symbol-function function)) args))
+(defvar tramp-rpc--bypass-next-relay-call nil
+  "One-shot relay process token for bypassing tramp-rpc's send/eof advice.
+Bound by `tramp-rpc--send-local-relay-string' and `tramp-rpc--close-local-relay'
+and immediately cleared to nil inside the advice before invoking `orig-fun'.
+This avoids private `nadvice' internals while keeping any nested filter or timer
+calls (even for the exact same relay) properly routed to the remote process.")
 
 (defun tramp-rpc--send-local-relay-string (relay string)
   "Write STRING to local output RELAY without process routing."
-  (tramp-rpc--native-call #'process-send-string relay string))
+  (let ((tramp-rpc--bypass-next-relay-call relay))
+    (process-send-string relay string)))
 
 (defcustom tramp-rpc-synchronous-pipe-writes nil
   "Whether pipe process writes wait for remote acknowledgement.
@@ -85,84 +89,201 @@ round trips."
   :type 'boolean
   :group 'tramp-rpc)
 
-(defvar tramp-rpc--async-processes (make-hash-table :test 'eq)
-  "Hash table mapping local relay processes to their remote process info.
-Value is a plist with :vec, :pid, :connection-process, :delivery-timer,
-:stderr-buffer.")
+;; One `tramp-rpc-remote-process' object holds every piece of state a
+;; local relay process has about its remote counterpart: identity
+;; (vec, pid, owning connection generation), public process metadata
+;; (command, tty, coding, sentinels), terminal status, and the output
+;; delivery queue.  The relay process carries a single pointer to it
+;; under :tramp-rpc-remote-process, and while the process is live
+;; `tramp-rpc--managed-processes' maps the relay to that same object and
+;; `tramp-rpc--pid-index' maps (transport . pid) to the relay in O(1).
+;; Terminal status therefore remains readable from the relay after its live
+;; index entries are removed, without a second copy of the state.
 
-(defvar tramp-rpc--pty-processes (make-hash-table :test 'eq)
-  "Hash table mapping local relay processes to their remote PTY process info.
-Value is a plist with :vec, :pid.")
+(cl-defstruct (tramp-rpc-remote-process
+               (:constructor tramp-rpc--make-remote-process)
+               (:copier nil))
+  "State of one managed remote process behind a local relay process."
+  ;; TRAMP vector and remote PID; PID is nil for direct SSH PTYs, whose
+  ;; remote process is the SSH session itself.
+  vec pid
+  ;; The `tramp-rpc-connection' generation that started the process.
+  connection
+  ;; Flavor flags: RPC PTY, or direct SSH PTY (PTY is then also set).
+  pty direct-ssh
+  ;; Public metadata reported through the process API.
+  command tty-name coding remote-os
+  ;; Sentinel chain: tramp-rpc's own sentinel wraps the caller's,
+  ;; which must run exactly once.
+  own-sentinel user-sentinel user-sentinel-called
+  ;; Terminal status.  EXITED is the local relay, REMOTE-EXITED the
+  ;; remote process; TRANSPORT-CLEANUP marks transport teardown.
+  exited remote-exited transport-cleanup
+  exit-code exit-signal
+  ;; Ordered stdin write queue key, see `tramp-rpc--process-write-queues'.
+  write-queue-key
+  ;; Optional separate stderr relay.
+  stderr-buffer stderr-process
+  ;; O(1) FIFO output delivery queue (HEAD . TAIL) or nil, single exit,
+  ;; its timer, and the reentrancy guard for the delivery loop.
+  pending-output pending-exit delivery-timer delivering
+  ;; Serialized async PTY resize state: at most one resize RPC in flight,
+  ;; with newer (COLS . ROWS) coalesced into `pending-resize'.
+  resize-in-flight pending-resize)
+
+(cl-defstruct (tramp-rpc-write-queue
+               (:constructor tramp-rpc--make-write-queue)
+               (:copier nil))
+  "Ordered asynchronous stdin write queue for one remote process."
+  vec pid connection connection-process owner-process
+  ;; O(1) FIFO queue: (HEAD . TAIL) cons cell, or nil when empty.
+  pending
+  current writing failure)
+
+(defun tramp-rpc--fifo-push (fifo item)
+  "Append ITEM to FIFO (a (HEAD . TAIL) cons or nil) in O(1) and return it."
+  (let ((cell (list item)))
+    (if fifo
+        (progn
+          (setcdr (cdr fifo) cell)
+          (setcdr fifo cell)
+          fifo)
+      (cons cell cell))))
+
+(defun tramp-rpc--fifo-push-front (fifo item)
+  "Prepend ITEM to FIFO (a (HEAD . TAIL) cons or nil) and return it."
+  (if fifo
+      (cons (cons item (car fifo)) (cdr fifo))
+    (let ((cell (list item)))
+      (cons cell cell))))
+
+(defun tramp-rpc--fifo-items (fifo)
+  "Return the list of items currently in FIFO without mutating it."
+  (and fifo (car fifo)))
+
+(defun tramp-rpc--remote-process (process)
+  "Return PROCESS's `tramp-rpc-remote-process' state, or nil.
+Use this where PROCESS may be an ordinary local process; slot accessors
+require the non-nil result."
+  (and (processp process)
+       (process-get process :tramp-rpc-remote-process)))
+
+(defun tramp-rpc--ensure-remote-process (process)
+  "Return PROCESS's remote-process state, attaching a new one if needed."
+  (or (tramp-rpc--remote-process process)
+      (let ((remote (tramp-rpc--make-remote-process)))
+        (process-put process :tramp-rpc-remote-process remote)
+        remote)))
+
+(defvar tramp-rpc--managed-processes (make-hash-table :test 'eq)
+  "Hash table mapping live local relay processes to `tramp-rpc-remote-process'.
+Holds pipe relays, RPC PTY relays, and direct SSH PTYs uniformly; flavor is
+recorded in the struct's `pty' and `direct-ssh' slots.")
+
+(defvar tramp-rpc--pid-index (make-hash-table :test 'equal)
+  "O(1) secondary index mapping (TRANSPORT . PID) to live local relay process.")
+
+(defun tramp-rpc--pid-index-key (remote)
+  "Return the (TRANSPORT . PID) index key for REMOTE, or nil if unindexed."
+  (when-let* ((pid (tramp-rpc-remote-process-pid remote))
+              (transport (tramp-rpc--connection-transport
+                          (tramp-rpc-remote-process-connection remote))))
+    (cons transport pid)))
 
 (defun tramp-rpc--track-managed-process
-    (process vec pid connection pty &optional stderr-buffer stderr-process)
+    (process vec pid connection pty &optional stderr-buffer stderr-process direct-ssh)
   "Register PROCESS with PID on VEC using its starting CONNECTION.
-PTY selects the RPC PTY index; direct SSH PTYs are registered separately.
+PTY marks PTY processes; DIRECT-SSH marks direct SSH PTYs (which have nil PID).
 STDERR-BUFFER and STDERR-PROCESS identify the optional separate stderr relay.
 Terminal status remains on PROCESS after its live index entry is removed."
-  (process-put process :tramp-rpc-vec vec)
-  (process-put process :tramp-rpc-pid pid)
-  (process-put process :tramp-rpc-connection connection)
-  (process-put process :tramp-rpc-connection-process
-               (tramp-rpc-connection-process connection))
-  (when pty (process-put process :tramp-rpc-pty t))
-  (puthash process
-           (list :vec vec :pid pid
-                 :connection-process (tramp-rpc-connection-process connection)
-                 :rpc-pty pty :stderr-buffer stderr-buffer
-                 :stderr-process stderr-process :pending-output nil
-                 :pending-exit nil :delivery-timer nil)
-           (if pty tramp-rpc--pty-processes tramp-rpc--async-processes)))
+  (let ((remote (tramp-rpc--ensure-remote-process process)))
+    (setf (tramp-rpc-remote-process-vec remote) vec
+          (tramp-rpc-remote-process-pid remote) pid
+          (tramp-rpc-remote-process-connection remote) connection
+          (tramp-rpc-remote-process-pty remote) pty
+          (tramp-rpc-remote-process-direct-ssh remote) direct-ssh
+          (tramp-rpc-remote-process-stderr-buffer remote) stderr-buffer
+          (tramp-rpc-remote-process-stderr-process remote) stderr-process)
+    (puthash process remote tramp-rpc--managed-processes)
+    (when-let* ((key (tramp-rpc--pid-index-key remote)))
+      (puthash key process tramp-rpc--pid-index))))
+
+(defun tramp-rpc--unindex-managed-process (process &optional remote)
+  "Remove PROCESS from `tramp-rpc--managed-processes' and `tramp-rpc--pid-index'.
+REMOTE is PROCESS's remote-process record when the caller already has it."
+  (let ((info (or remote (gethash process tramp-rpc--managed-processes))))
+    (when info
+      (when-let* ((key (tramp-rpc--pid-index-key info)))
+        (when (eq (gethash key tramp-rpc--pid-index) process)
+          (remhash key tramp-rpc--pid-index))))
+    (remhash process tramp-rpc--managed-processes)))
+
+(defun tramp-rpc--clear-delivery-state (process)
+  "Drop PROCESS's queued delivery state, retaining its terminal status.
+Pending output used to live only in the index tables and became garbage
+when an entry was removed.  On the process-attached state it must be
+released explicitly, or anything retaining the dead relay also retains
+every undelivered chunk."
+  (when-let* ((remote (tramp-rpc--remote-process process)))
+    (setf (tramp-rpc-remote-process-pending-output remote) nil
+          (tramp-rpc-remote-process-pending-exit remote) nil
+          (tramp-rpc-remote-process-stderr-buffer remote) nil
+          (tramp-rpc-remote-process-stderr-process remote) nil)))
 
 (defun tramp-rpc--forget-managed-process (process)
   "Release PROCESS's live indexes and timers, retaining its terminal status."
-  (dolist (table (list tramp-rpc--async-processes tramp-rpc--pty-processes))
-    (tramp-rpc--cancel-process-timers table process)
-    (remhash process table)))
+  (tramp-rpc--cancel-process-timers process)
+  (tramp-rpc--unindex-managed-process process)
+  (tramp-rpc--clear-delivery-state process))
 
 (defvar tramp-rpc--process-write-queues (make-hash-table :test 'equal)
-  "Hash table mapping (connection process . remote PID) to write queue state.
-Value is a plist with :vec, :connection, :connection-process, :owner-process,
-:pending, :current, :writing, and :failure.")
+  "Hash table mapping (connection-process . remote-pid) to `tramp-rpc-write-queue'.")
 
 (defcustom tramp-rpc-write-queue-drain-timeout 5.0
   "Seconds to wait for queued process writes before signaling an error."
   :type 'number
   :group 'tramp-rpc)
 
-(defun tramp-rpc--schedule-process-timer (table process timer-key function &rest args)
-  "Schedule FUNCTION in PROCESS's TIMER-KEY slot in TABLE.
+(defun tramp-rpc--schedule-process-timer (process function &rest args)
+  "Schedule FUNCTION as PROCESS's delivery timer.
 A callback that runs after cleanup sees no tracking entry and cannot
 reschedule itself."
-  (when-let* ((info (gethash process table)))
-    (when-let* ((old (plist-get info timer-key)))
+  (when-let* ((remote (gethash process tramp-rpc--managed-processes)))
+    (when-let* ((old (tramp-rpc-remote-process-delivery-timer remote)))
       (cancel-timer old))
     (let (timer)
       (setq timer
             (run-at-time
              0 nil
              (lambda ()
-               (when-let* ((current (gethash process table))
-                           ((eq timer (plist-get current timer-key))))
-                 (puthash process (plist-put current timer-key nil) table)
+               (when-let* ((current (gethash process tramp-rpc--managed-processes))
+                           ((eq timer (tramp-rpc-remote-process-delivery-timer
+                                       current))))
+                 (setf (tramp-rpc-remote-process-delivery-timer current) nil)
                  (apply function args)))))
-      (puthash process (plist-put info timer-key timer) table)
+      (setf (tramp-rpc-remote-process-delivery-timer remote) timer)
       (when tramp-rpc--process-timer-recorder
+        ;; Record a predicate, not the slot location: the transport's
+        ;; suspended-timer wait only needs to know whether TIMER is
+        ;; still this process's current delivery timer.
         (funcall tramp-rpc--process-timer-recorder
-                 timer table process timer-key))
+                 timer
+                 (lambda ()
+                   (when-let* ((current (gethash process tramp-rpc--managed-processes)))
+                     (eq timer (tramp-rpc-remote-process-delivery-timer
+                                current))))))
       timer)))
 
-(defun tramp-rpc--cancel-process-timers (table process)
-  "Cancel and clear PROCESS's delivery timer in TABLE."
-  (when-let* ((info (gethash process table)))
-    (when-let* ((timer (plist-get info :delivery-timer)))
+(defun tramp-rpc--cancel-process-timers (process)
+  "Cancel and clear PROCESS's delivery timer."
+  (when-let* ((remote (or (gethash process tramp-rpc--managed-processes)
+                          (tramp-rpc--remote-process process))))
+    (when-let* ((timer (tramp-rpc-remote-process-delivery-timer remote)))
       (cancel-timer timer)
-      (setq info (plist-put info :delivery-timer nil)))
-    (puthash process info table)))
+      (setf (tramp-rpc-remote-process-delivery-timer remote) nil))))
 
 (define-error 'tramp-rpc-process-write-error
   "TRAMP-RPC process write failed" 'remote-file-error)
-
 
 (defun tramp-rpc--process-write-queue-key (vec pid &optional connection)
   "Return the write queue key for VEC and remote PID.
@@ -174,15 +295,15 @@ CONNECTION is the captured RPC connection process."
 
 (defun tramp-rpc--process-write-queue-current-p (queue)
   "Return non-nil when QUEUE still belongs to VEC's current connection."
-  (let ((connection (plist-get queue :connection-process))
-        (current (tramp-rpc--get-connection (plist-get queue :vec))))
+  (let ((connection (tramp-rpc-write-queue-connection-process queue))
+        (current (tramp-rpc--get-connection (tramp-rpc-write-queue-vec queue))))
     (and connection current
          (eq connection (tramp-rpc-connection-process current)))))
 
 (defun tramp-rpc--process-write-queue-live-p (queue)
   "Return non-nil when QUEUE still owns live local and RPC processes."
-  (let ((connection (plist-get queue :connection-process))
-        (owner (plist-get queue :owner-process)))
+  (let ((connection (tramp-rpc-write-queue-connection-process queue))
+        (owner (tramp-rpc-write-queue-owner-process queue)))
     (and queue
          (or (not (processp connection)) (process-live-p connection))
          (or (not (processp owner)) (process-live-p owner)))))
@@ -198,9 +319,26 @@ encoded a second time."
 
 (defun tramp-rpc--process-coding (process)
   "Return PROCESS's public (DECODING . ENCODING) coding pair."
-  (or (process-get process :tramp-rpc-coding)
+  (or (when-let* ((remote (tramp-rpc--remote-process process)))
+        (tramp-rpc-remote-process-coding remote))
       (cons (car default-process-coding-system)
             (cdr default-process-coding-system))))
+
+(defun tramp-rpc--owner-connection (process)
+  "Return the connection generation captured for relay PROCESS, or nil."
+  (when-let* ((remote (tramp-rpc--remote-process process)))
+    (tramp-rpc-remote-process-connection remote)))
+
+(defun tramp-rpc--user-sentinel (process)
+  "Return relay PROCESS's caller sentinel, or nil when unmanaged."
+  (when-let* ((remote (tramp-rpc--remote-process process)))
+    (tramp-rpc-remote-process-user-sentinel remote)))
+
+(defun tramp-rpc--rpc-pty-process-p (process)
+  "Return non-nil when PROCESS is an RPC PTY relay, not a direct SSH PTY."
+  (when-let* ((remote (tramp-rpc--remote-process process)))
+    (and (tramp-rpc-remote-process-pty remote)
+         (not (tramp-rpc-remote-process-direct-ssh remote)))))
 
 (defun tramp-rpc--encode-process-input (process data)
   "Encode DATA once with PROCESS's public encoding coding system.
@@ -249,30 +387,33 @@ Emacs to retain decoder state across RPC chunks."
                    requested
                  (cons requested requested))))
     (set-process-coding-system process (car pair) 'binary)
-    (process-put process :tramp-rpc-coding pair)
+    (setf (tramp-rpc-remote-process-coding (tramp-rpc--ensure-remote-process process)) pair)
     pair))
 
 (defun tramp-rpc--process-write-queue-pending-bytes (queue)
   "Return the number of bytes still held by QUEUE, including its current write."
   (+ (length (tramp-rpc--process-write-data-bytes
-              (or (plist-get queue :current) "")))
-     (cl-loop for item in (plist-get queue :pending)
+              (or (tramp-rpc-write-queue-current queue) "")))
+     (cl-loop for item in (tramp-rpc--fifo-items
+                           (tramp-rpc-write-queue-pending queue))
               sum (length (tramp-rpc--process-write-data-bytes
                            (plist-get item :data))))))
 
 (defun tramp-rpc--process-write-queue-fail (queue reason &optional error)
   "Mark QUEUE failed for REASON, preserving its unsent bytes and ERROR."
-  (unless (plist-get queue :failure)
-    (setq queue
-          (plist-put queue :failure
-                     (list :reason reason :error error
-                           :pending-bytes
-                           (tramp-rpc--process-write-queue-pending-bytes queue)))))
-  (plist-put queue :writing nil))
+  (unless (tramp-rpc-write-queue-failure queue)
+    (setf (tramp-rpc-write-queue-failure queue)
+          (list :reason reason :error error
+                :pending-bytes
+                (tramp-rpc--process-write-queue-pending-bytes queue))))
+  (setf (tramp-rpc-write-queue-writing queue) nil)
+  queue)
 
-(defun tramp-rpc--signal-process-write-failure (queue)
-  "Signal QUEUE's structured write failure."
-  (let ((failure (plist-get queue :failure)))
+(defun tramp-rpc--signal-process-write-failure (failure-or-queue)
+  "Signal structured write failure from FAILURE-OR-QUEUE."
+  (let ((failure (if (tramp-rpc-write-queue-p failure-or-queue)
+                     (tramp-rpc-write-queue-failure failure-or-queue)
+                   (plist-get failure-or-queue :failure))))
     (when failure
       (signal 'tramp-rpc-process-write-error
               (list (format "Process write failed (%s; %d pending bytes)"
@@ -283,15 +424,16 @@ Emacs to retain decoder state across RPC chunks."
 (defun tramp-rpc--process-write-queue-key-for-owner (vec pid owner)
   "Return the exact queue key for VEC, PID, and OWNER.
 Capture a connection only when this is the first operation for OWNER."
-  (or (and (processp owner) (process-get owner :tramp-rpc-write-queue-key))
-      (let* ((connection (or (and (processp owner)
-                                  (process-get owner :tramp-rpc-connection))
+  (or (when-let* ((remote (tramp-rpc--remote-process owner)))
+        (tramp-rpc-remote-process-write-queue-key remote))
+      (let* ((connection (or (tramp-rpc--owner-connection owner)
                              (tramp-rpc--ensure-connection vec)))
              (key (tramp-rpc--process-write-queue-key
                    vec pid (tramp-rpc-connection-process connection))))
         (when (processp owner)
-          (process-put owner :tramp-rpc-connection connection)
-          (process-put owner :tramp-rpc-write-queue-key key))
+          (let ((remote (tramp-rpc--ensure-remote-process owner)))
+            (setf (tramp-rpc-remote-process-connection remote) connection
+                  (tramp-rpc-remote-process-write-queue-key remote) key)))
         key)))
 
 ;; ============================================================================
@@ -306,18 +448,20 @@ Returns the remote process PID."
   (let ((result (tramp-rpc--call vec "process.start"
                                  `((cmd . ,program)
                                    (args . ,(vconcat args))
-                                   (cwd . ,cwd)
+                                   (cwd . ,(when cwd
+                                             (tramp-rpc--path-to-bin cwd)))
                                    ,@(when env `((env . ,env))))
                                  connection)))
     (alist-get 'pid result)))
 
-(defun tramp-rpc--forget-write-queue (local-process info)
-  "Remove the write queue of relay LOCAL-PROCESS with tracking INFO."
-  (when-let* ((pid (plist-get info :pid))
-              (vec (plist-get info :vec)))
-    (remhash (or (process-get local-process :tramp-rpc-write-queue-key)
+(defun tramp-rpc--forget-write-queue (_local-process remote)
+  "Remove the write queue of a relay from its REMOTE state."
+  (when-let* ((pid (tramp-rpc-remote-process-pid remote))
+              (vec (tramp-rpc-remote-process-vec remote)))
+    (remhash (or (tramp-rpc-remote-process-write-queue-key remote)
                  (tramp-rpc--process-write-queue-key
-                  vec pid (plist-get info :connection-process)))
+                  vec pid (tramp-rpc--connection-transport
+                           (tramp-rpc-remote-process-connection remote))))
              tramp-rpc--process-write-queues)))
 
 (defun tramp-rpc--write-remote-process (vec pid data &optional owner-process)
@@ -330,61 +474,56 @@ its queue is gone and must not be created again."
   (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
                      vec pid owner-process))
          (queue (gethash queue-key tramp-rpc--process-write-queues))
-         (connection (or (plist-get queue :connection)
-                         (and (processp owner-process)
-                              (process-get owner-process :tramp-rpc-connection))
+         (connection (or (and queue (tramp-rpc-write-queue-connection queue))
+                         (tramp-rpc--owner-connection owner-process)
                          (tramp-rpc--ensure-connection vec)))
          (state (or queue
-                    (list :vec vec :pid pid :connection connection
-                          :connection-process (tramp-rpc-connection-process connection)
-                          :owner-process owner-process :pending nil
-                          :current nil :writing nil))))
+                    (let ((q (tramp-rpc--make-write-queue
+                              :vec vec :pid pid :connection connection
+                              :connection-process
+                              (tramp-rpc-connection-process connection)
+                              :owner-process owner-process)))
+                      (puthash queue-key q tramp-rpc--process-write-queues)
+                      q))))
     (cond
-     ((plist-get state :failure)
+     ((tramp-rpc-write-queue-failure state)
       (tramp-rpc--signal-process-write-failure state))
      ((not (tramp-rpc--process-write-queue-current-p state))
-      (setq state (tramp-rpc--process-write-queue-fail
-                   state :connection-replaced))
-      (puthash queue-key state tramp-rpc--process-write-queues)
+      (tramp-rpc--process-write-queue-fail state :connection-replaced)
       (tramp-rpc--signal-process-write-failure state))
      (t
-      (setq state (plist-put state :pending
-                             (append (plist-get state :pending)
-                                     (list (list :vec vec :pid pid :data data)))))
-      (puthash queue-key state tramp-rpc--process-write-queues)
-      (unless (plist-get state :writing)
+      (setf (tramp-rpc-write-queue-pending state)
+            (tramp-rpc--fifo-push (tramp-rpc-write-queue-pending state)
+                                  (list :vec vec :pid pid :data data)))
+      (unless (tramp-rpc-write-queue-writing state)
         (tramp-rpc--process-write-queue queue-key))))))
 
 (defun tramp-rpc--process-write-queue (queue-key)
   "Process the next pending write for QUEUE-KEY."
   (let* ((queue (gethash queue-key tramp-rpc--process-write-queues))
-         (pending (plist-get queue :pending)))
-    (when (and pending (not (plist-get queue :failure)))
+         (pending (and queue (tramp-rpc-write-queue-pending queue))))
+    (when (and pending (not (tramp-rpc-write-queue-failure queue)))
       (cond
        ((not (tramp-rpc--process-write-queue-current-p queue))
-        (puthash queue-key (tramp-rpc--process-write-queue-fail
-                            queue :connection-replaced)
-                 tramp-rpc--process-write-queues))
+        (tramp-rpc--process-write-queue-fail queue :connection-replaced))
        ((not (tramp-rpc--process-write-queue-live-p queue))
-        (puthash queue-key (tramp-rpc--process-write-queue-fail
-                            queue :connection-unavailable)
-                 tramp-rpc--process-write-queues))
+        (tramp-rpc--process-write-queue-fail queue :connection-unavailable))
        (t
-        (let* ((item (car pending))
+        (let* ((item (caar pending))
+               (next (cdar pending))
                (vec (plist-get item :vec))
                (pid (plist-get item :pid))
-               (data (plist-get item :data))
-               (state (plist-put (plist-put (copy-sequence queue)
-                                            :pending (cdr pending))
-                                 :current data)))
-          (setq state (plist-put state :writing t))
-          (puthash queue-key state tramp-rpc--process-write-queues)
+               (data (plist-get item :data)))
+          (setf (tramp-rpc-write-queue-pending queue)
+                (when next (cons next (cdr pending)))
+                (tramp-rpc-write-queue-current queue) data
+                (tramp-rpc-write-queue-writing queue) t)
           (condition-case err
               (tramp-rpc--call-async
                vec "process.write"
                `((pid . ,pid)
                  (data . ,(msgpack-bin-make
-                            (tramp-rpc--process-write-data-bytes data))))
+                           (tramp-rpc--process-write-data-bytes data))))
                (lambda (response)
                  ;; Cleanup may have removed the queue while this response was
                  ;; in flight.  Never recreate it or affect another generation.
@@ -392,26 +531,29 @@ its queue is gone and must not be created again."
                                          tramp-rpc--process-write-queues)))
                    (cond
                     ((not (tramp-rpc--process-write-queue-current-p q))
-                     (puthash queue-key (tramp-rpc--process-write-queue-fail
-                                         q :connection-replaced)
-                              tramp-rpc--process-write-queues))
+                     (tramp-rpc--process-write-queue-fail q :connection-replaced))
+                    ((eql (tramp-rpc-protocol-error-code response)
+                          tramp-rpc-protocol-error-server-busy)
+                     ;; Admission rejected the write before it reached the
+                     ;; child.  Send it again first, keeping `writing' set so
+                     ;; later writes stay queued behind it.
+                     (setf (tramp-rpc-write-queue-pending q)
+                           (tramp-rpc--fifo-push-front
+                            (tramp-rpc-write-queue-pending q) item)
+                           (tramp-rpc-write-queue-current q) nil)
+                     (run-at-time tramp-rpc--server-busy-retry-delay nil
+                                  #'tramp-rpc--process-write-queue queue-key))
                     ((plist-get response :error)
-                     (puthash queue-key (tramp-rpc--process-write-queue-fail
-                                         q :rpc-error (plist-get response :error))
-                              tramp-rpc--process-write-queues))
+                     (tramp-rpc--process-write-queue-fail
+                      q :rpc-error (plist-get response :error)))
                     (t
-                     (setq q (plist-put q :current nil))
-                     (setq q (plist-put q :writing nil))
-                     (puthash queue-key q tramp-rpc--process-write-queues)
+                     (setf (tramp-rpc-write-queue-current q) nil
+                           (tramp-rpc-write-queue-writing q) nil)
                      (tramp-rpc--process-write-queue queue-key)))))
-               (plist-get state :connection))
+               (tramp-rpc-write-queue-connection queue))
             (error
-             (let ((q (gethash queue-key tramp-rpc--process-write-queues)))
-               (when q
-                 (puthash queue-key
-                          (tramp-rpc--process-write-queue-fail
-                           q :send-error err)
-                          tramp-rpc--process-write-queues)))
+             (when-let* ((q (gethash queue-key tramp-rpc--process-write-queues)))
+               (tramp-rpc--process-write-queue-fail q :send-error err))
              (signal (car err) (cdr err))))))))))
 
 (defun tramp-rpc--drain-write-queue (vec pid &optional owner-process)
@@ -421,25 +563,22 @@ OWNER-PROCESS owns the request."
                      vec pid owner-process))
          (deadline (+ (float-time) tramp-rpc-write-queue-drain-timeout)))
     (while (let ((queue (gethash queue-key tramp-rpc--process-write-queues)))
-             (and queue (not (plist-get queue :failure))
+             (and queue (not (tramp-rpc-write-queue-failure queue))
                   (tramp-rpc--process-write-queue-current-p queue)
                   (tramp-rpc--process-write-queue-live-p queue)
-                  (or (plist-get queue :writing) (plist-get queue :pending))
+                  (or (tramp-rpc-write-queue-writing queue)
+                      (tramp-rpc-write-queue-pending queue))
                   (< (float-time) deadline)))
       (accept-process-output nil 0.01))
     (when-let* ((queue (gethash queue-key tramp-rpc--process-write-queues)))
       (cond
        ((not (tramp-rpc--process-write-queue-current-p queue))
-        (setq queue (tramp-rpc--process-write-queue-fail
-                     queue :connection-replaced))
-        (puthash queue-key queue tramp-rpc--process-write-queues))
+        (tramp-rpc--process-write-queue-fail queue :connection-replaced))
        ((not (tramp-rpc--process-write-queue-live-p queue))
-        (setq queue (tramp-rpc--process-write-queue-fail
-                     queue :connection-unavailable))
-        (puthash queue-key queue tramp-rpc--process-write-queues))
-       ((or (plist-get queue :writing) (plist-get queue :pending))
-        (setq queue (tramp-rpc--process-write-queue-fail queue :timeout))
-        (puthash queue-key queue tramp-rpc--process-write-queues)))
+        (tramp-rpc--process-write-queue-fail queue :connection-unavailable))
+       ((or (tramp-rpc-write-queue-writing queue)
+            (tramp-rpc-write-queue-pending queue))
+        (tramp-rpc--process-write-queue-fail queue :timeout)))
       (tramp-rpc--signal-process-write-failure queue))))
 
 (defun tramp-rpc--process-error-kind (err)
@@ -455,9 +594,8 @@ PID is the remote process ID."
   (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
                      vec pid owner-process))
          (queue (gethash queue-key tramp-rpc--process-write-queues))
-         (connection (or (plist-get queue :connection)
-                         (and (processp owner-process)
-                              (process-get owner-process :tramp-rpc-connection))
+         (connection (or (and queue (tramp-rpc-write-queue-connection queue))
+                         (tramp-rpc--owner-connection owner-process)
                          (tramp-rpc--ensure-connection vec))))
     ;; The drain reports a replaced connection itself.  Do not store QUEUE
     ;; again: cleanup may have removed it while the drain waited.
@@ -492,7 +630,7 @@ PID is the remote process ID."
   "Number of managed process starts awaiting local registration.")
 
 (defvar tramp-rpc--early-process-notifications nil
-  "Notifications for PIDs whose start is not registered yet, oldest first.
+  "Notifications for PIDs whose start is not registered yet, newest first.
 Entries are (TRANSPORT PID METHOD . PARAMS).")
 
 (defmacro tramp-rpc--with-process-start (&rest body)
@@ -514,56 +652,54 @@ and claimed by `tramp-rpc--register-managed-process'."
   ;; Keep the OS on the relay: teardown can clear the connection cache before
   ;; its sentinel runs.  The startup system.info is already cached, so no RPC
   ;; is needed while registering or reporting an exit.
-  (when-let* ((vec (process-get local-process :tramp-rpc-vec)))
-    (process-put local-process :tramp-rpc-remote-os
-                 (alist-get 'os (tramp-rpc--cached-system-info vec))))
-  (let ((transport (process-get local-process :tramp-rpc-connection-process))
-        (pid (process-get local-process :tramp-rpc-pid)))
+  (when-let* ((remote (tramp-rpc--remote-process local-process))
+              (vec (tramp-rpc-remote-process-vec remote)))
+    (setf (tramp-rpc-remote-process-remote-os remote)
+          (alist-get 'os (tramp-rpc--cached-system-info vec))))
+  (let* ((remote (tramp-rpc--remote-process local-process))
+         (transport (tramp-rpc--connection-transport
+                     (tramp-rpc-remote-process-connection remote)))
+         (pid (tramp-rpc-remote-process-pid remote))
+         matched remaining)
+    ;; Partition early notifications in O(N), preserving oldest-first delivery.
     (dolist (entry tramp-rpc--early-process-notifications)
-      (when (and (eq (nth 0 entry) transport) (eql (nth 1 entry) pid))
-        (setq tramp-rpc--early-process-notifications
-              (delq entry tramp-rpc--early-process-notifications))
-        (tramp-rpc--dispatch-process-notification
-         local-process (nth 2 entry) (nthcdr 3 entry))))
+      (if (and (eq (nth 0 entry) transport) (eql (nth 1 entry) pid))
+          (push entry matched)
+        (push entry remaining)))
+    (setq tramp-rpc--early-process-notifications (nreverse remaining))
+    (dolist (entry matched)
+      (tramp-rpc--dispatch-process-notification
+       local-process (nth 2 entry) (nthcdr 3 entry)))
     ;; Transport teardown may have run while process.start was waiting, before
     ;; there was a relay to clean up.  Do not leave that late registration live.
     (when (tramp-rpc--transport-dead-p transport)
-      (let ((pty (process-get local-process :tramp-rpc-pty))
-            (vec (process-get local-process :tramp-rpc-vec)))
-        ;; A final notification received with the start response is still valid.
-        ;; Deliver it before deciding whether connection death killed the child.
-        (if pty
-            (tramp-rpc--deliver-pending-pty-output local-process)
-          (tramp-rpc--deliver-pending-process-output local-process))
-        (unless (process-get local-process :tramp-rpc-remote-exited)
-          (if pty
-              (tramp-rpc--cleanup-pty-processes vec transport)
-            (tramp-rpc--cleanup-async-processes vec transport)))))))
+      ;; A final notification received with the start response is still valid.
+      ;; Deliver it before deciding whether connection death killed the child.
+      (tramp-rpc--deliver-pending-output local-process)
+      ;; Only this registration missed the transport teardown.  Others on the
+      ;; transport were handled then; a PTY whose exit is recorded may still
+      ;; be draining its final output.
+      (unless (tramp-rpc-remote-process-remote-exited remote)
+        (tramp-rpc--release-managed-process local-process remote)
+        (tramp-rpc--forget-write-queue local-process remote)))))
 
-(defun tramp-rpc--find-notification-process (table connection pid)
-  "Find the relay in TABLE for remote PID on exact CONNECTION generation."
-  (let (match)
-    (when (and (processp connection) (integerp pid))
-      (maphash
-       (lambda (local-process info)
-         (when (and (null match)
-                    (process-live-p local-process)
-                    (= (or (plist-get info :pid) -1) pid)
-                    (eq connection (plist-get info :connection-process)))
-           (setq match local-process)))
-       table))
-    match))
+(defun tramp-rpc--find-notification-process (connection pid)
+  "Find the live relay for remote PID on exact CONNECTION generation in O(1)."
+  (when (and (processp connection) (integerp pid))
+    (let ((process (gethash (cons connection pid) tramp-rpc--pid-index)))
+      (when (and process (process-live-p process))
+        process))))
 
 (defun tramp-rpc--handle-process-output-notification (local-process params)
   "Queue output PARAMS for pipe relay LOCAL-PROCESS."
-  (when-let* ((info (gethash local-process tramp-rpc--async-processes)))
+  (when-let* ((info (gethash local-process tramp-rpc--managed-processes)))
     (let ((stdout (when-let* ((value (alist-get 'stdout params)))
                     (tramp-rpc--binary-bytes value)))
           (stderr (when-let* ((value (alist-get 'stderr params)))
                     (tramp-rpc--binary-bytes value))))
       (when (or stdout stderr)
         (tramp-rpc--queue-process-output
-         local-process stdout stderr (plist-get info :stderr-buffer))))))
+         local-process stdout stderr (tramp-rpc-remote-process-stderr-buffer info))))))
 
 (defun tramp-rpc--deliver-process-output (local-process stdout stderr stderr-buffer)
   "Deliver STDOUT and STDERR to LOCAL-PROCESS.
@@ -580,56 +716,73 @@ STDERR-BUFFER is the separate stderr buffer, or nil to mix with stdout."
       (tramp-rpc--debug "DELIVER stderr %d bytes" (length stderr))
       (let ((stderr-process
              (when stderr-buffer
-               (plist-get (gethash local-process tramp-rpc--async-processes)
-                          :stderr-process))))
+               (when-let* ((remote (gethash local-process
+                                            tramp-rpc--managed-processes)))
+                 (tramp-rpc-remote-process-stderr-process remote)))))
         (tramp-rpc--send-local-relay-string
          (if (and stderr-process (process-live-p stderr-process))
              stderr-process
            local-process)
          stderr)))))
 
-(defun tramp-rpc--take-pending (local-process table key)
-  "Remove and return the first item of LOCAL-PROCESS's KEY queue in TABLE.
-The :pending-exit slot holds a single item rather than a list."
-  (when-let* ((info (gethash local-process table))
-              (pending (plist-get info key)))
-    (puthash local-process
-             (plist-put info key (and (eq key :pending-output) (cdr pending)))
-             table)
-    (if (eq key :pending-output) (car pending) pending)))
+(defun tramp-rpc--take-pending (local-process key)
+  "Remove and return the first item of LOCAL-PROCESS's KEY queue in O(1).
+The :pending-exit slot holds a single item rather than a FIFO."
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes)))
+    (pcase key
+      (:pending-output
+       (when-let* ((fifo (tramp-rpc-remote-process-pending-output remote)))
+         (let ((item (caar fifo))
+               (next (cdar fifo)))
+           (setf (tramp-rpc-remote-process-pending-output remote)
+                 (when next (cons next (cdr fifo))))
+           item)))
+      (:pending-exit
+       (when-let* ((pending (tramp-rpc-remote-process-pending-exit remote)))
+         (setf (tramp-rpc-remote-process-pending-exit remote) nil)
+         pending)))))
 
-(defun tramp-rpc--deliver-pending (local-process table deliver finish)
-  "Deliver LOCAL-PROCESS's queued output from TABLE in order, then its exit.
+(defun tramp-rpc--deliver-pending (local-process deliver finish)
+  "Deliver LOCAL-PROCESS's queued output in order, then its exit.
 DELIVER is called with each queued output chunk and FINISH with the queued
 exit.  Writing a chunk to a full relay pipe lets Emacs run timers and
 filters, which can queue newer chunks and call this again for the same
 process.  Only the outermost call delivers: it takes one chunk at a time,
 so newer chunks still follow older ones, and the exit, which closes the
 relay, waits until every chunk is written."
-  (when-let* ((info (gethash local-process table))
-              ((not (plist-get info :delivering))))
-    (puthash local-process (plist-put info :delivering t) table)
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes))
+              ((not (tramp-rpc-remote-process-delivering remote))))
+    (setf (tramp-rpc-remote-process-delivering remote) t)
     (unwind-protect
         (let (item)
           (while (setq item (tramp-rpc--take-pending
-                             local-process table :pending-output))
+                             local-process :pending-output))
             (funcall deliver item))
           (when (setq item (tramp-rpc--take-pending
-                            local-process table :pending-exit))
+                            local-process :pending-exit))
             (funcall finish item)))
-      (when-let* ((info (gethash local-process table)))
-        (puthash local-process (plist-put info :delivering nil) table)))))
+      (when-let* ((current (gethash local-process tramp-rpc--managed-processes)))
+        (setf (tramp-rpc-remote-process-delivering current) nil)))))
 
-(defun tramp-rpc--deliver-pending-process-output (local-process)
-  "Deliver queued output and then any exit for LOCAL-PROCESS."
-  (tramp-rpc--deliver-pending
-   local-process tramp-rpc--async-processes
-   (lambda (chunk)
-     (apply #'tramp-rpc--deliver-process-output local-process chunk))
-   (lambda (pending-exit)
-     (accept-process-output local-process 0.01 nil t)
-     (apply #'tramp-rpc--handle-process-exit local-process
-            (cdr pending-exit)))))
+(defun tramp-rpc--deliver-pending-output (local-process)
+  "Deliver queued output and then any exit for pipe or PTY LOCAL-PROCESS."
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes)))
+    (if (tramp-rpc-remote-process-pty remote)
+        (tramp-rpc--deliver-pending
+         local-process
+         (lambda (output)
+           (when (process-live-p local-process)
+             (tramp-rpc--send-local-relay-string local-process output)))
+         (lambda (pending-exit)
+           (apply #'tramp-rpc--handle-pty-exit local-process (cdr pending-exit))))
+      (tramp-rpc--deliver-pending
+       local-process
+       (lambda (chunk)
+         (apply #'tramp-rpc--deliver-process-output local-process chunk))
+       (lambda (pending-exit)
+         (accept-process-output local-process 0.01 nil t)
+         (apply #'tramp-rpc--handle-process-exit local-process
+                (cdr pending-exit)))))))
 
 (defun tramp-rpc--queue-process-output (local-process stdout stderr stderr-buffer)
   "Queue one non-exit output chunk and schedule its exact delivery once.
@@ -637,85 +790,83 @@ LOCAL-PROCESS is the local relay process.
 STDOUT is the process standard output.
 STDERR is the process standard error output.
 STDERR-BUFFER receives standard error output."
-  (when-let* ((info (gethash local-process tramp-rpc--async-processes)))
-    (setq info (plist-put info :pending-output
-                          (append (plist-get info :pending-output)
-                                  (list (list stdout stderr stderr-buffer)))))
-    (puthash local-process info tramp-rpc--async-processes)
-    (unless (plist-get info :delivery-timer)
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes)))
+    (setf (tramp-rpc-remote-process-pending-output remote)
+          (tramp-rpc--fifo-push (tramp-rpc-remote-process-pending-output remote)
+                                (list stdout stderr stderr-buffer)))
+    (unless (tramp-rpc-remote-process-delivery-timer remote)
       (tramp-rpc--schedule-process-timer
-       tramp-rpc--async-processes local-process :delivery-timer
-       #'tramp-rpc--deliver-pending-process-output local-process))))
+       local-process #'tramp-rpc--deliver-pending-output local-process))))
 
 (defun tramp-rpc--queue-process-exit (local-process exit-code &optional exit-signal)
   "Queue EXIT-CODE after all pending output for LOCAL-PROCESS.
 EXIT-SIGNAL is the signal number that terminated the process, if any."
-  (when-let* ((info (gethash local-process tramp-rpc--async-processes)))
-    (setq info (plist-put info :pending-exit
-                          (list 'exit (if (integerp exit-code) exit-code -1)
-                                exit-signal)))
-    (puthash local-process info tramp-rpc--async-processes)
-    (unless (plist-get info :delivery-timer)
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes)))
+    (setf (tramp-rpc-remote-process-pending-exit remote)
+          (list 'exit (if (integerp exit-code) exit-code -1) exit-signal))
+    (unless (tramp-rpc-remote-process-delivery-timer remote)
       (tramp-rpc--schedule-process-timer
-       tramp-rpc--async-processes local-process :delivery-timer
-       #'tramp-rpc--deliver-pending-process-output local-process))))
+       local-process #'tramp-rpc--deliver-pending-output local-process))))
 
 (defun tramp-rpc--call-user-sentinel-once (process sentinel event)
   "Call SENTINEL for PROCESS once, recording that it was called."
-  (when (and sentinel
-             (not (process-get process :tramp-rpc-user-sentinel-called)))
-    (process-put process :tramp-rpc-user-sentinel-called t)
-    (funcall sentinel process event)))
+  (when sentinel
+    (let ((remote (tramp-rpc--ensure-remote-process process)))
+      (unless (tramp-rpc-remote-process-user-sentinel-called remote)
+        (setf (tramp-rpc-remote-process-user-sentinel-called remote) t)
+        (funcall sentinel process event)))))
 
 (defun tramp-rpc--pipe-process-sentinel (proc event &optional user-sentinel)
   "Sentinel for pipe relay PROC, preserving USER-SENTINEL exactly once.
 The relay remains tracked while its sentinel runs; cleanup removes it after
 that chain has completed.
 EVENT is the process event string."
-  (when (and (memq (process-status proc) '(exit signal))
-             (gethash proc tramp-rpc--async-processes))
-    (let* ((info (gethash proc tramp-rpc--async-processes))
-           (vec (plist-get info :vec))
-           (pid (plist-get info :pid))
-           (connection (plist-get info :connection-process)))
-      (tramp-rpc--cancel-process-timers tramp-rpc--async-processes proc)
+  (when-let* (((memq (process-status proc) '(exit signal)))
+              (info (gethash proc tramp-rpc--managed-processes))
+              ((not (tramp-rpc-remote-process-pty info))))
+    (let ((vec (tramp-rpc-remote-process-vec info))
+          (pid (tramp-rpc-remote-process-pid info))
+          (connection (tramp-rpc--connection-transport
+                       (tramp-rpc-remote-process-connection info))))
+      (tramp-rpc--cancel-process-timers proc)
       ;; A relay killed or deleted locally never sees the remote exit,
       ;; which otherwise removes the queue.
       (tramp-rpc--forget-write-queue proc info)
       (let ((kill-remote
-             (not (or (process-get proc :tramp-rpc-exited)
-                      (process-get proc :tramp-rpc-remote-exited)
-                      (process-get proc :tramp-rpc-transport-cleanup)
+             (not (or (tramp-rpc-remote-process-exited info)
+                      (tramp-rpc-remote-process-remote-exited info)
+                      (tramp-rpc-remote-process-transport-cleanup info)
                       (tramp-rpc--transport-dead-p connection)))))
         ;; Mark the relay terminal before waiting for the remote kill, so a
         ;; sentinel call nested in that wait does not kill it again.
-        (process-put proc :tramp-rpc-exited t)
+        (setf (tramp-rpc-remote-process-exited info) t)
         (when (and kill-remote vec pid)
           (tramp-rpc--best-effort
             (tramp-rpc--kill-remote-process
-             vec pid 9 (process-get proc :tramp-rpc-connection)))))
-      (when-let* ((stderr-process (plist-get info :stderr-process)))
+             vec pid 9 (tramp-rpc-remote-process-connection info)))))
+      (when-let* ((stderr-process (tramp-rpc-remote-process-stderr-process info)))
         (when (process-live-p stderr-process)
           (tramp-rpc--best-effort (delete-process stderr-process))))
       (tramp-rpc--call-user-sentinel-once
        proc user-sentinel (tramp-rpc--remote-exit-event proc event))
-      (remhash proc tramp-rpc--async-processes))))
+      (tramp-rpc--clear-delivery-state proc)
+      (tramp-rpc--unindex-managed-process proc info))))
 
 (defun tramp-rpc--remote-exit-event (process fallback)
   "Return the sentinel event for the remote exit of PROCESS.
 FALLBACK is used when the remote status is unknown.  Signal deaths use the
 lowercase signal description, like local processes (\"killed\\n\")."
-  (let ((exit-signal (process-get process :tramp-rpc-exit-signal))
-        (exit-code (process-get process :tramp-rpc-exit-code)))
+  (let* ((remote (tramp-rpc--remote-process process))
+         (exit-signal (and remote (tramp-rpc-remote-process-exit-signal remote)))
+         (exit-code (and remote (tramp-rpc-remote-process-exit-code remote))))
     (cond
      ((integerp exit-signal)
       (format "%s\n" (downcase (tramp-rpc-protocol-signal-description
                                  exit-signal
-                                 (process-get process :tramp-rpc-remote-os)))))
+                                 (tramp-rpc-remote-process-remote-os remote)))))
      ((null exit-code) fallback)
      ((= exit-code 0) "finished\n")
      (t (format "exited abnormally with code %d\n" exit-code)))))
-
 
 (defun tramp-rpc--handle-process-exit (local-process exit-code &optional exit-signal)
   "Handle exit of remote process associated with LOCAL-PROCESS.
@@ -731,37 +882,38 @@ before the cat relay drains its pipe causes a stale FD that makes
 `input-pending-p' return t permanently, starving keyboard input.
 EXIT-CODE is the process exit status and EXIT-SIGNAL the terminating signal
 number, if any."
-  (let ((info (gethash local-process tramp-rpc--async-processes)))
-    (when info
-      (tramp-rpc--cancel-process-timers tramp-rpc--async-processes local-process)
-      (tramp-rpc--forget-write-queue local-process info)
-      (process-put local-process :tramp-rpc-exit-code (or exit-code 0))
-      (process-put local-process :tramp-rpc-exit-signal
-                   (and (natnump exit-signal) exit-signal))
-      (process-put local-process :tramp-rpc-remote-exited t)
-      ;; Finish a separate stderr relay before closing stdout, so the public
-      ;; process cannot report exit while final stderr bytes remain queued.
-      (if-let* ((stderr-process (plist-get info :stderr-process))
-                ((process-live-p stderr-process)))
-          (let ((old-sentinel (process-sentinel stderr-process)))
-            (set-process-sentinel
-             stderr-process
-             (lambda (process event)
-               (when (memq (process-status process) '(exit signal))
-                 (tramp-rpc--close-local-relay local-process))
-               (when old-sentinel
-                 (tramp-rpc--best-effort
-                   (funcall old-sentinel process event)))))
-            (condition-case nil
-                (process-send-eof stderr-process)
-              (error (tramp-rpc--close-local-relay local-process))))
-        (tramp-rpc--close-local-relay local-process)))))
+  (when-let* ((info (gethash local-process tramp-rpc--managed-processes))
+              ((not (tramp-rpc-remote-process-pty info))))
+    (tramp-rpc--cancel-process-timers local-process)
+    (tramp-rpc--forget-write-queue local-process info)
+    (setf (tramp-rpc-remote-process-exit-code info) (or exit-code 0)
+          (tramp-rpc-remote-process-exit-signal info)
+          (and (natnump exit-signal) exit-signal)
+          (tramp-rpc-remote-process-remote-exited info) t)
+    ;; Finish a separate stderr relay before closing stdout, so the public
+    ;; process cannot report exit while final stderr bytes remain queued.
+    (if-let* ((stderr-process (tramp-rpc-remote-process-stderr-process info))
+              ((process-live-p stderr-process)))
+        (let ((old-sentinel (process-sentinel stderr-process)))
+          (set-process-sentinel
+           stderr-process
+           (lambda (process event)
+             (when (memq (process-status process) '(exit signal))
+               (tramp-rpc--close-local-relay local-process))
+             (when old-sentinel
+               (tramp-rpc--best-effort
+                 (funcall old-sentinel process event)))))
+          (condition-case nil
+              (process-send-eof stderr-process)
+            (error (tramp-rpc--close-local-relay local-process))))
+      (tramp-rpc--close-local-relay local-process))))
 
 (defun tramp-rpc--close-local-relay (local-process)
   "Send local EOF to LOCAL-PROCESS and let its output drain naturally."
   (when (process-live-p local-process)
     (tramp-rpc--best-effort
-      (tramp-rpc--native-call #'process-send-eof local-process))))
+      (let ((tramp-rpc--bypass-next-relay-call local-process))
+        (process-send-eof local-process)))))
 
 ;; ============================================================================
 ;; Sentinels
@@ -772,10 +924,10 @@ number, if any."
 Callers such as `vc-do-command' and `compile' set the sentinel after the
 process has started.  Once SENTINEL is installed, `set-process-sentinel' and
 `process-sentinel' on PROCESS reach the caller's sentinel kept in its
-:tramp-rpc-user-sentinel property instead, which SENTINEL calls with the
-remote exit status."
+remote-process state instead, which SENTINEL calls with the remote
+exit status."
   (set-process-sentinel process sentinel)
-  (process-put process :tramp-rpc-own-sentinel sentinel))
+  (setf (tramp-rpc-remote-process-own-sentinel (tramp-rpc--ensure-remote-process process)) sentinel))
 
 (defun tramp-rpc--pipe-relay-sentinel (process event)
   "Sentinel of pipe relay PROCESS for local EVENT.
@@ -783,7 +935,7 @@ After the sentinel has run, delete the exited relay.  Otherwise
 `get-buffer-process' keeps returning it, and `vc-dir-busy' reports an
 update in progress."
   (tramp-rpc--pipe-process-sentinel
-   process event (process-get process :tramp-rpc-user-sentinel))
+   process event (tramp-rpc--user-sentinel process))
   (when (memq (process-status process) '(exit signal))
     (run-at-time 0 nil (lambda ()
                          (unless (process-live-p process)
@@ -902,8 +1054,13 @@ Resolves program path and loads direnv environment from working directory."
     ;; buffer setup, stderr validation, and TRAMP file-name parsing.  The body
     ;; below is only the RPC-specific process creation path.
     (tramp-skeleton-make-process args nil t
-      ;; Unquote localname in case of file-name-quoted paths (e.g. /: prefix).
-      (setq localname (file-name-unquote localname))
+      ;; The skeleton checks the list, not its program.  RPC cannot create a
+      ;; commandless PTY, even when Emacs's shell quoting accepts nil.
+      (unless (stringp (car command))
+        (signal 'wrong-type-argument (list #'stringp (car command))))
+      ;; Unquote localname in case of file-name-quoted paths (e.g. /: prefix),
+      ;; and treat an empty one as the remote home directory.
+      (setq localname (tramp-rpc--process-directory localname))
       (let* ((sudo-command (and (car command)
                                 (string= (file-name-nondirectory (car command))
                                          "sudo")))
@@ -924,7 +1081,7 @@ Resolves program path and loads direnv environment from working directory."
         ;; use sudo's stdin wrapper; a separate PTY preauth can miss tty-scoped
         ;; sudo timestamps and leave the pipe-mode command unauthenticated.
         (when pipe-sudo
-          (let ((ssh-user (or (tramp-rpc--ssh-detail-user v) (user-login-name))))
+          (let ((ssh-user (tramp-rpc--sudo-ssh-user v)))
             (if (tramp-rpc--sudo-password-required-p v)
                 (setq sudo-password (tramp-rpc--sudo-read-password v ssh-user)
                       ;; This RPC path invokes sudo directly, so unlike the SSH
@@ -1007,7 +1164,8 @@ Resolves program path and loads direnv environment from working directory."
                        local-process)
                     ((error quit)
                      (tramp-rpc--forget-managed-process local-process)
-                     (remhash (process-get local-process :tramp-rpc-write-queue-key)
+                     (remhash (tramp-rpc-remote-process-write-queue-key
+                               (tramp-rpc--remote-process local-process))
                               tramp-rpc--process-write-queues)
                      (dolist (relay (list (car relays) (cdr relays)))
                        (when (processp relay)
@@ -1021,7 +1179,9 @@ Resolves program path and loads direnv environment from working directory."
 
                 (when filter
                   (set-process-filter local-process filter))
-                (process-put local-process :tramp-rpc-user-sentinel sentinel)
+                (setf (tramp-rpc-remote-process-user-sentinel
+                       (tramp-rpc--ensure-remote-process local-process))
+                      sentinel)
                 (tramp-rpc--install-own-sentinel
                  local-process #'tramp-rpc--pipe-relay-sentinel)
 
@@ -1047,12 +1207,13 @@ PROGRAM is the command to run, ARGS are its arguments."
 ;; ============================================================================
 
 (defun tramp-rpc--make-pty-process (vec name buffer command coding noquery
-                                         filter sentinel localname &optional direnv-env)
+                                         filter sentinel localname &optional process-env)
   "Create a PTY-based process for terminal emulators.
 VEC is the tramp connection vector.
 NAME, BUFFER, COMMAND, CODING, NOQUERY, FILTER, SENTINEL are process params.
 LOCALNAME is the remote working directory.
-DIRENV-ENV is an optional alist of environment variables from direnv.
+PROCESS-ENV is the effective child environment alist built by
+`tramp-rpc--process-environment' (configured PATH, direnv, caller overrides).
 
 When `tramp-rpc-use-direct-ssh-pty' is non-nil (the default), this uses
 a direct SSH connection for the PTY, providing much lower latency for
@@ -1064,21 +1225,21 @@ interactive terminal use.  Otherwise, uses the RPC-based PTY implementation."
            (not (tramp-rpc--sudo-rpc-hop-vec vec)))
       ;; Use direct SSH for low-latency PTY
       (tramp-rpc--make-direct-ssh-pty-process
-       vec name buffer command coding noquery filter sentinel localname direnv-env)
+       vec name buffer command coding noquery filter sentinel localname process-env)
     ;; Use RPC-based PTY
     (tramp-rpc--make-rpc-pty-process
-     vec name buffer command coding noquery filter sentinel localname direnv-env)))
+     vec name buffer command coding noquery filter sentinel localname process-env)))
 
 (defun tramp-rpc--direct-ssh-pty-sentinel (process event)
   "Remove direct SSH PTY PROCESS and invoke its user sentinel once.
 EVENT is the process event string."
   (when (memq (process-status process) '(exit signal))
-    (remhash process tramp-rpc--pty-processes)
+    (tramp-rpc--unindex-managed-process process)
     (tramp-rpc--call-user-sentinel-once
-     process (process-get process :tramp-rpc-user-sentinel) event)))
+     process (tramp-rpc--user-sentinel process) event)))
 
 (defun tramp-rpc--make-direct-ssh-pty-process (vec name buffer command coding noquery
-                                                    filter sentinel localname &optional direnv-env)
+                                                    filter sentinel localname &optional process-env)
   "Create a PTY process using direct SSH connection.
 This provides much lower latency than the RPC-based PTY by using a direct
 SSH connection with `-t` for the terminal.  The SSH connection reuses the
@@ -1087,55 +1248,44 @@ existing ControlMaster socket, so authentication is already handled.
 VEC is the tramp connection vector.
 NAME, BUFFER, COMMAND, CODING, NOQUERY, FILTER, SENTINEL are process params.
 LOCALNAME is the remote working directory.
-DIRENV-ENV is an optional alist of environment variables from direnv."
+PROCESS-ENV is the effective child environment alist built by
+`tramp-rpc--process-environment'."
   (let* ((host (tramp-file-name-host vec))
-         (user (tramp-file-name-user vec))
-         (port (tramp-rpc--port-to-string (tramp-file-name-port vec)))
          (program (car command))
          (program-args (cdr command))
          ;; Build environment exports for the remote command
          (env-exports (mapconcat
                        (lambda (pair)
-                          (format "export %s=%s;"
-                                  (car pair)
-                                  (tramp-shell-quote-argument (cdr pair))))
-                       (append direnv-env
+                         (format "export %s=%s;"
+                                 (car pair)
+                                 (tramp-shell-quote-argument (cdr pair))))
+                       (append process-env
                                `(("TERM" . ,(or (getenv "TERM") "xterm-256color"))))
                        " "))
          ;; Build the remote command - cd to dir, export env, exec program
+         ;; Leave a leading "~" unquoted so the remote shell expands it.
          (remote-cmd (format "cd %s && %s exec %s %s"
-                             (tramp-shell-quote-argument localname)
+                             (if (string-match
+                                  (rx bos "~" (? (group "/" (* anychar))) eos)
+                                  localname)
+                                 (concat "~" (when (match-beginning 1)
+                                               (tramp-shell-quote-argument
+                                                (match-string 1 localname))))
+                               (tramp-shell-quote-argument localname))
                              env-exports
-                              (tramp-shell-quote-argument program)
-                              (mapconcat #'tramp-shell-quote-argument program-args " ")))
-         (proxyjump (tramp-rpc--hops-to-proxyjump vec))
-         ;; Build SSH arguments for direct PTY connection
-         (ssh-args (append
-                    (list "ssh")
-                    ;; Request PTY allocation
-                    (list "-t" "-t")  ; Force PTY even without controlling terminal
-                    ;; Reuse ControlMaster if enabled
-                    (when tramp-rpc-use-controlmaster
-                      (list "-o" "ControlMaster=auto"
-                            "-o" (format "ControlPath=%s"
-                                         (tramp-rpc--controlmaster-socket-path vec))
-                            "-o" (format "ControlPersist=%s"
-                                         tramp-rpc-controlmaster-persist)))
-                    ;; Only use BatchMode=yes when ControlMaster handles auth;
-                    ;; without it, BatchMode=yes prevents password prompts.
-                    (when tramp-rpc-use-controlmaster
-                      (list "-o" "BatchMode=yes"))
-                    (list "-o" "StrictHostKeyChecking=accept-new")
-                    ;; Suppress "Shared connection to ... closed." messages
-                    (list "-o" "LogLevel=error")
-                    ;; User-specified and default SSH options
-                    (tramp-rpc--ssh-option-args)
-                    ;; Raw SSH arguments
-                    tramp-rpc-ssh-args
-                    ;; Connection parameters
-                    (tramp-rpc--ssh-identity-args user port proxyjump)
-                    ;; Host and command
-                    (list host remote-cmd)))
+                             (tramp-shell-quote-argument program)
+                             (mapconcat #'tramp-shell-quote-argument program-args " ")))
+         ;; Build SSH arguments via the shared transport builder so
+         ;; ControlMaster, ProxyJump, and user SSH option precedence stay unified.
+         (ssh-args (tramp-rpc--build-ssh-args
+                    vec
+                    ;; Keep SSH's "Shared connection ... closed" notice
+                    ;; out of the terminal whatever the user's LogLevel.
+                    :leading-options '("LogLevel=error")
+                    :batch-mode tramp-rpc-use-controlmaster
+                    :controlmaster (and tramp-rpc-use-controlmaster 'auto)
+                    :extra-args (list "-t" "-t")
+                    :remote-command (list remote-cmd)))
          ;; Normalize buffer
          (actual-buffer (cond
                          ((bufferp buffer) buffer)
@@ -1150,7 +1300,7 @@ DIRENV-ENV is an optional alist of environment variables from direnv."
                          ssh-args)))
 
     (tramp-rpc--debug "DIRECT-SSH-PTY started: %s -> %s %S"
-                     process host command)
+                      process host command)
 
     ;; Configure the process
     (when coding
@@ -1165,21 +1315,13 @@ DIRENV-ENV is an optional alist of environment variables from direnv."
     ;; Normal exits must remove PTY tracking.
     (tramp-rpc--install-own-sentinel process #'tramp-rpc--direct-ssh-pty-sentinel)
 
-    ;; Store tramp-rpc metadata for compatibility with other code
-    (let ((connection (tramp-rpc--get-connection vec)))
-      (process-put process :tramp-rpc-connection-process
-                   (tramp-rpc--connection-transport connection)))
-    (puthash process
-             (list :vec vec
-                   :connection-process
-                   (process-get process :tramp-rpc-connection-process)
-                   :direct-ssh t)
-             tramp-rpc--pty-processes)
-    (process-put process :tramp-rpc-pty t)
-    (process-put process :tramp-rpc-direct-ssh t)
-    (process-put process :tramp-rpc-vec vec)
-    (process-put process :tramp-rpc-user-sentinel sentinel)
-    (process-put process :tramp-rpc-command command)
+    ;; A direct SSH PTY has no remote PID; its connection is only the
+    ;; generation live at creation, used to scope transport cleanup.
+    (tramp-rpc--track-managed-process
+     process vec nil (tramp-rpc--get-connection vec) t nil nil t)
+    (let ((remote (tramp-rpc--remote-process process)))
+      (setf (tramp-rpc-remote-process-user-sentinel remote) sentinel
+            (tramp-rpc-remote-process-command remote) command))
     ;; Standard tramp property expected by tests and upstream code
     (process-put process 'remote-command command)
     (process-put process 'tramp-vector vec)
@@ -1187,14 +1329,15 @@ DIRENV-ENV is an optional alist of environment variables from direnv."
     process))
 
 (defun tramp-rpc--make-rpc-pty-process (vec name buffer command coding noquery
-                                             filter sentinel localname &optional direnv-env)
+                                             filter sentinel localname &optional process-env)
   "Create a PTY-based process using the RPC server.
 This is the fallback when direct SSH PTY is disabled.
 
 VEC is the tramp connection vector.
 NAME, BUFFER, COMMAND, CODING, NOQUERY, FILTER, SENTINEL are process params.
 LOCALNAME is the remote working directory.
-DIRENV-ENV is an optional alist of environment variables for the process."
+PROCESS-ENV is the effective child environment alist built by
+`tramp-rpc--process-environment'."
   (tramp-rpc--with-process-start
     (let* ((program (car command))
            (program-args (cdr command))
@@ -1204,14 +1347,15 @@ DIRENV-ENV is an optional alist of environment variables for the process."
            (cols (car size))
            ;; Build environment - add TERM after caller/remote env so it wins.
            (term-env (or (getenv "TERM") "xterm-256color"))
-           (full-env (append direnv-env `(("TERM" . ,term-env))))
+           (full-env (append process-env `(("TERM" . ,term-env))))
            ;; Capture before starting: the wait can invalidate or replace the
            ;; connection registered under VEC.
            (connection (tramp-rpc--ensure-connection vec))
            (result (tramp-rpc--call vec "process.start_pty"
                                     `((cmd . ,program)
                                       (args . ,(vconcat program-args))
-                                      (cwd . ,localname)
+                                      (cwd . ,(when localname
+                                                (tramp-rpc--path-to-bin localname)))
                                       (rows . ,rows)
                                       (cols . ,cols)
                                       (env . ,full-env)) connection))
@@ -1232,8 +1376,8 @@ DIRENV-ENV is an optional alist of environment variables for the process."
              (or name "tramp-rpc-pty") actual-buffer nil
              (lambda ()
                (tramp-rpc--best-effort
-                (tramp-rpc--call vec "process.close_pty"
-                                 `((pid . ,remote-pid)) connection)))))
+                 (tramp-rpc--call vec "process.close_pty"
+                                  `((pid . ,remote-pid)) connection)))))
            (local-process (car relays)))
 
       ;; Configure the local relay process.  Its write side is binary; the
@@ -1245,9 +1389,10 @@ DIRENV-ENV is an optional alist of environment variables for the process."
 
       ;; Store process info
       (tramp-rpc--track-managed-process local-process vec remote-pid connection t)
-      (process-put local-process :tramp-rpc-user-sentinel sentinel)
-      (process-put local-process :tramp-rpc-command command)
-      (process-put local-process :tramp-rpc-tty-name tty-name)
+      (let ((remote (tramp-rpc--remote-process local-process)))
+        (setf (tramp-rpc-remote-process-user-sentinel remote) sentinel
+              (tramp-rpc-remote-process-command remote) command
+              (tramp-rpc-remote-process-tty-name remote) tty-name))
       ;; Standard tramp property expected by tests and upstream code
       (process-put local-process 'remote-command command)
       (process-put local-process 'tramp-vector vec)
@@ -1291,50 +1436,38 @@ Returns (COLS . ROWS)."
               '(80 . 24))))
       '(80 . 24))))
 
-(defun tramp-rpc--deliver-pending-pty-output (local-process)
-  "Deliver queued PTY bytes and then any exit for LOCAL-PROCESS."
-  (tramp-rpc--deliver-pending
-   local-process tramp-rpc--pty-processes
-   (lambda (output)
-     (when (process-live-p local-process)
-       (tramp-rpc--send-local-relay-string local-process output)))
-   (lambda (pending-exit)
-     (apply #'tramp-rpc--handle-pty-exit local-process (cdr pending-exit)))))
-
 (defun tramp-rpc--queue-pty-delivery
     (local-process &optional output exit-code exit-p exit-signal)
   "Queue PTY OUTPUT and optional EXIT-CODE for LOCAL-PROCESS.
 EXIT-P marks a terminal delivery; EXIT-SIGNAL is the terminating signal."
-  (when-let* ((info (gethash local-process tramp-rpc--pty-processes)))
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes)))
     (when output
-      (setq info (plist-put info :pending-output
-                            (append (plist-get info :pending-output)
-                                    (list output)))))
+      (setf (tramp-rpc-remote-process-pending-output remote)
+            (tramp-rpc--fifo-push
+             (tramp-rpc-remote-process-pending-output remote)
+             output)))
     (when exit-p
-      (setq info (plist-put info :pending-exit
-                            (list 'exit
-                                  (if (integerp exit-code) exit-code -1)
-                                  exit-signal))))
-    (puthash local-process info tramp-rpc--pty-processes)
-    (unless (plist-get info :delivery-timer)
+      (setf (tramp-rpc-remote-process-pending-exit remote)
+            (list 'exit (if (integerp exit-code) exit-code -1) exit-signal)))
+    (unless (tramp-rpc-remote-process-delivery-timer remote)
       (tramp-rpc--schedule-process-timer
-       tramp-rpc--pty-processes local-process :delivery-timer
-       #'tramp-rpc--deliver-pending-pty-output local-process))))
+       local-process #'tramp-rpc--deliver-pending-output local-process))))
 
 (defun tramp-rpc--handle-pty-exit (local-process exit-code &optional exit-signal)
   "Handle exit of PTY process associated with LOCAL-PROCESS.
 EXIT-CODE is the process exit status and EXIT-SIGNAL the terminating signal
 number, if any.  The server already released the remote PTY when it reported
 the exit."
-  (when (gethash local-process tramp-rpc--pty-processes)
-    (tramp-rpc--cancel-process-timers tramp-rpc--pty-processes local-process)
+  (when-let* ((remote (gethash local-process tramp-rpc--managed-processes))
+              ((tramp-rpc-remote-process-pty remote)))
+    (tramp-rpc--cancel-process-timers local-process)
     ;; A terminal server response without a status is abnormal.  In
     ;; particular, do not translate a killed remote PTY into local success.
-    (process-put local-process :tramp-rpc-exit-code
-                 (if (integerp exit-code) exit-code -1))
-    (process-put local-process :tramp-rpc-exit-signal
-                 (and (natnump exit-signal) exit-signal))
-    (process-put local-process :tramp-rpc-remote-exited t)
+    (setf (tramp-rpc-remote-process-exit-code remote)
+          (if (integerp exit-code) exit-code -1)
+          (tramp-rpc-remote-process-exit-signal remote)
+          (and (natnump exit-signal) exit-signal)
+          (tramp-rpc-remote-process-remote-exited remote) t)
     ;; Close the relay's local stdin and let cat flush the final PTY bytes
     ;; before exiting naturally.  A zero-timeout `accept-process-output' after
     ;; `process-send-string' does not wait for the relay round trip, while
@@ -1345,53 +1478,114 @@ the exit."
   "Sentinel for PTY relay PROCESS, preserving its user sentinel once.
 EVENT is the process event string."
   (when (memq (process-status process) '(exit signal))
-    (when-let* ((info (gethash process tramp-rpc--pty-processes)))
-      (tramp-rpc--cancel-process-timers tramp-rpc--pty-processes process)
+    (when-let* ((info (gethash process tramp-rpc--managed-processes))
+                ((tramp-rpc-remote-process-pty info)))
+      (tramp-rpc--cancel-process-timers process)
       ;; A transport cleanup already requested/closed the remote PTY.
       (let ((kill-remote
-             (not (or (process-get process :tramp-rpc-exited)
-                      (process-get process :tramp-rpc-remote-exited)
-                      (process-get process :tramp-rpc-transport-cleanup)
+             (not (or (tramp-rpc-remote-process-exited info)
+                      (tramp-rpc-remote-process-remote-exited info)
+                      (tramp-rpc-remote-process-transport-cleanup info)
                       (tramp-rpc--transport-dead-p
-                       (plist-get info :connection-process))))))
+                       (tramp-rpc--connection-transport
+                        (tramp-rpc-remote-process-connection info)))))))
         ;; As for pipe relays, mark terminal before the synchronous kill wait
         ;; can re-enter this sentinel.
-        (process-put process :tramp-rpc-exited t)
-        (when (and kill-remote (plist-get info :vec) (plist-get info :pid))
+        (setf (tramp-rpc-remote-process-exited info) t)
+        (when (and kill-remote
+                   (tramp-rpc-remote-process-vec info)
+                   (tramp-rpc-remote-process-pid info))
           (tramp-rpc--best-effort
-            (tramp-rpc--call (plist-get info :vec) "process.kill_pty"
-                             `((pid . ,(plist-get info :pid)) (signal . 9))
-                             (process-get process :tramp-rpc-connection)))))
+            (tramp-rpc--call (tramp-rpc-remote-process-vec info) "process.kill_pty"
+                             `((pid . ,(tramp-rpc-remote-process-pid info))
+                               (signal . 9))
+                             (tramp-rpc-remote-process-connection info)))))
       (tramp-rpc--call-user-sentinel-once
-       process (process-get process :tramp-rpc-user-sentinel)
+       process (tramp-rpc--user-sentinel process)
        (tramp-rpc--remote-exit-event process event))
       ;; Run after the wrapped/user sentinel has observed the exit.
-      (remhash process tramp-rpc--pty-processes))))
+      (tramp-rpc--clear-delivery-state process)
+      (tramp-rpc--unindex-managed-process process info))))
 
 ;; ============================================================================
-;; PTY window resize support
+;; PTY window resize support (non-blocking)
 ;; ============================================================================
+
+(defconst tramp-rpc--pty-resize-busy-retries 50
+  "Number of times a PTY resize rejected as busy is sent again.")
+
+(defun tramp-rpc--send-pty-resize (process remote cols rows &optional attempt)
+  "Send one `process.resize_pty' RPC for PROCESS/REMOTE with COLS and ROWS.
+Then drain any coalesced resize.  A resize the server rejects as busy did
+not run; it is sent again, with the newest pending size, up to
+`tramp-rpc--pty-resize-busy-retries' times.  ATTEMPT counts those retries."
+  (let* ((vec (tramp-rpc-remote-process-vec remote))
+         (pid (tramp-rpc-remote-process-pid remote))
+         (connection (tramp-rpc-remote-process-connection remote))
+         (transport (and connection (tramp-rpc-connection-process connection))))
+    (if (not (and (process-live-p process)
+                  (not (tramp-rpc-remote-process-exited remote))
+                  (not (tramp-rpc-remote-process-remote-exited remote))
+                  (processp transport)
+                  (process-live-p transport)))
+        (setf (tramp-rpc-remote-process-resize-in-flight remote) nil
+              (tramp-rpc-remote-process-pending-resize remote) nil)
+      (setf (tramp-rpc-remote-process-resize-in-flight remote) t)
+      (condition-case err
+          (tramp-rpc--call-async
+           vec "process.resize_pty"
+           `((pid . ,pid) (cols . ,cols) (rows . ,rows))
+           (lambda (response)
+             (if (and (eql (tramp-rpc-protocol-error-code response)
+                           tramp-rpc-protocol-error-server-busy)
+                      (< (or attempt 0) tramp-rpc--pty-resize-busy-retries))
+                 ;; Stay in flight so newer sizes keep coalescing, and send
+                 ;; whichever size is newest when the retry fires.
+                 (run-at-time
+                  tramp-rpc--server-busy-retry-delay nil
+                  (lambda ()
+                    (let ((size (or (tramp-rpc-remote-process-pending-resize remote)
+                                    (cons cols rows))))
+                      (setf (tramp-rpc-remote-process-pending-resize remote) nil)
+                      (tramp-rpc--send-pty-resize
+                       process remote (car size) (cdr size)
+                       (1+ (or attempt 0))))))
+               (when-let* ((rpc-err (plist-get response :error)))
+                 (tramp-rpc--debug "PTY resize failed: %S" rpc-err))
+               (setf (tramp-rpc-remote-process-resize-in-flight remote) nil)
+               (when-let* ((next (tramp-rpc-remote-process-pending-resize remote)))
+                 (setf (tramp-rpc-remote-process-pending-resize remote) nil)
+                 (tramp-rpc--send-pty-resize
+                  process remote (car next) (cdr next)))))
+           connection)
+        (error
+         (setf (tramp-rpc-remote-process-resize-in-flight remote) nil
+               (tramp-rpc-remote-process-pending-resize remote) nil)
+         (tramp-rpc--debug "PTY resize send failed: %s"
+                           (error-message-string err)))))))
+
+(defun tramp-rpc--resize-pty-async (process remote cols rows)
+  "Send an asynchronous `process.resize_pty' RPC for PROCESS/REMOTE.
+COLS and ROWS are the new PTY dimensions.  Never blocks Emacs redisplay
+or `window-size' adjustment hooks.  Keeps at
+most one resize RPC in flight per PTY and coalesces newer dimensions into
+`pending-resize' so out-of-order server execution cannot apply a stale size."
+  (if (tramp-rpc-remote-process-resize-in-flight remote)
+      (setf (tramp-rpc-remote-process-pending-resize remote) (cons cols rows))
+    (tramp-rpc--send-pty-resize process remote cols rows)))
 
 (defun tramp-rpc--adjust-pty-window-size (process _windows)
   "Adjust PTY window size after an Emacs window resize.
 PROCESS is the local relay process, WINDOWS is the list of windows.
 Returns nil to tell Emacs not to call `set-process-window-size' on
-the local relay process (we handle resizing via RPC to the remote)."
-  (when (and (process-live-p process)
-             (process-get process :tramp-rpc-pty))
-    (when-let* ((vec (process-get process :tramp-rpc-vec))
-               (pid (process-get process :tramp-rpc-pid)))
+the local relay process (we handle resizing asynchronously via RPC)."
+  (when (process-live-p process)
+    (when-let* ((remote (tramp-rpc--remote-process process))
+                ((tramp-rpc-remote-process-pty remote))
+                ((tramp-rpc-remote-process-vec remote))
+                ((tramp-rpc-remote-process-pid remote)))
       (let ((size (tramp-rpc--get-terminal-size (process-buffer process))))
-        ;; Resize the remote PTY.  A transport race is expected when the
-        ;; process exits while Emacs is dispatching a window change.
-        (condition-case err
-            (tramp-rpc--call-fast vec "process.resize_pty"
-                                  `((pid . ,pid)
-                                    (cols . ,(car size))
-                                    (rows . ,(cdr size))))
-          ((file-error remote-file-error)
-           (tramp-rpc--debug "PTY resize failed: %s"
-                             (error-message-string err)))))))
+        (tramp-rpc--resize-pty-async process remote (car size) (cdr size)))))
   ;; Return nil - we handle resizing ourselves, Emacs shouldn't try to
   ;; set-process-window-size on our local relay process
   nil)
@@ -1403,9 +1597,10 @@ the calculated size for the specific terminal emulator.
 DISPLAY-UPDATER is a function (width height) that updates the terminal display.
 Returns the final (width . height) cons, or nil if resize was not handled."
   (when (process-live-p process)
-    (when-let* ((vec (process-get process :tramp-rpc-vec))
-               (pid (process-get process :tramp-rpc-pid))
-               (buf (process-buffer process)))
+    (when-let* ((remote (tramp-rpc--remote-process process))
+                ((tramp-rpc-remote-process-vec remote))
+                ((tramp-rpc-remote-process-pid remote))
+                (buf (process-buffer process)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (let* ((size (funcall window-adjust-process-window-size-function
@@ -1420,16 +1615,7 @@ Returns the final (width . height) cons, or nil if resize was not handled."
                   (setq width (car adjusted)
                         height (cdr adjusted))))
               (when (and (> width 0) (> height 0))
-                ;; Resize remote PTY.  Ignore only the expected transport race
-                ;; when the process exits during a display update.
-                (condition-case err
-                    (tramp-rpc--call-fast vec "process.resize_pty"
-                                          `((pid . ,pid)
-                                            (cols . ,width)
-                                            (rows . ,height)))
-                  ((file-error remote-file-error)
-                   (tramp-rpc--debug "terminal resize failed: %s"
-                                     (error-message-string err))))
+                (tramp-rpc--resize-pty-async process remote width height)
                 ;; Let terminal-specific code update display
                 (when display-updater
                   (funcall display-updater width height))
@@ -1442,24 +1628,22 @@ direct SSH PTYs, whose resize SSH handles.
 WINDOWS is the list of windows displaying the process buffer."
   (cond
    ;; RPC-based PTY - resize via RPC
-   ((and (processp process)
-         (process-get process :tramp-rpc-pty)
-         (not (process-get process :tramp-rpc-direct-ssh)))
+   ((tramp-rpc--rpc-pty-process-p process)
     (unless vterm-copy-mode
-        (tramp-rpc--handle-pty-resize
-         process windows
-         ;; Size adjuster: apply vterm margins and minimum width
-         (lambda (width height)
-           (when (fboundp 'vterm--get-margin-width)
-             (setq width (- width (vterm--get-margin-width))))
-           (cons (max width vterm-min-window-width) height))
-         ;; Display updater: call vterm--set-size
-         (lambda (width height)
-           (when-let* (((boundp 'vterm--term))
-                       (term (symbol-value 'vterm--term))
-                       ((fboundp 'vterm--set-size)))
-             (funcall (symbol-function 'vterm--set-size)
-                      term height width))))))
+      (tramp-rpc--handle-pty-resize
+       process windows
+       ;; Size adjuster: apply vterm margins and minimum width
+       (lambda (width height)
+         (when (fboundp 'vterm--get-margin-width)
+           (setq width (- width (vterm--get-margin-width))))
+         (cons (max width vterm-min-window-width) height))
+       ;; Display updater: call vterm--set-size
+       (lambda (width height)
+         (when-let* (((boundp 'vterm--term))
+                     (term (symbol-value 'vterm--term))
+                     ((fboundp 'vterm--set-size)))
+           (funcall (symbol-function 'vterm--set-size)
+                    term height width))))))
    (t (funcall orig-fun process windows))))
 
 (defun tramp-rpc--eat-window-adjust-advice (orig-fun process windows)
@@ -1469,150 +1653,128 @@ direct SSH PTYs, whose resize SSH handles.
 WINDOWS is the list of windows displaying the process buffer."
   (cond
    ;; RPC-based PTY - resize via RPC
-   ((and (processp process)
-         (process-get process :tramp-rpc-pty)
-         (not (process-get process :tramp-rpc-direct-ssh)))
+   ((tramp-rpc--rpc-pty-process-p process)
     (tramp-rpc--handle-pty-resize
-       process windows
-       ;; Size adjuster: ensure minimum of 1
-       (lambda (width height)
-         (cons (max width 1) (max height 1)))
-       ;; Display updater: resize eat terminal and run hooks
-       (lambda (width height)
-         (when (and (boundp 'eat-terminal) eat-terminal
-                    (fboundp 'eat-term-resize)
-                    (fboundp 'eat-term-redisplay))
-           (eat-term-resize eat-terminal width height)
-           (eat-term-redisplay eat-terminal))
-         (pcase major-mode
-           ('eat-mode (run-hooks 'eat-update-hook))
-           ('eshell-mode (run-hooks 'eat-eshell-update-hook))))))
+     process windows
+     ;; Size adjuster: ensure minimum of 1
+     (lambda (width height)
+       (cons (max width 1) (max height 1)))
+     ;; Display updater: resize eat terminal and run hooks
+     (lambda (width height)
+       (when (and (boundp 'eat-terminal) eat-terminal
+                  (fboundp 'eat-term-resize)
+                  (fboundp 'eat-term-redisplay))
+         (eat-term-resize eat-terminal width height)
+         (eat-term-redisplay eat-terminal))
+       (pcase major-mode
+         ('eat-mode (run-hooks 'eat-update-hook))
+         ('eshell-mode (run-hooks 'eat-eshell-update-hook))))))
    (t (funcall orig-fun process windows))))
 
 ;; ============================================================================
-;; Process cleanup
+;; Process cleanup (unified for pipe and PTY relays)
 ;; ============================================================================
 
-(defun tramp-rpc--terminate-pty-processes (vec connection-process connection)
-  "Terminate remote PTYs for VEC and CONNECTION-PROCESS using CONNECTION.
+(defun tramp-rpc--terminate-managed-processes (vec connection-process connection)
+  "Terminate remote pipe and RPC PTY processes for VEC and CONNECTION-PROCESS.
+CONNECTION is the captured transport generation and remains usable after that
+generation has been detached from global connection lookup.
 Collect targets before issuing RPCs because processing a response may run
 callbacks that mutate the process registry."
-  (let (targets)
+  (let ((target-key (tramp-rpc--connection-key vec))
+        targets)
     (maphash
      (lambda (_local-process info)
-       (when (and (plist-get info :rpc-pty)
-                  (equal (tramp-rpc--connection-key (plist-get info :vec))
-                         (tramp-rpc--connection-key vec))
-                  (eq connection-process (plist-get info :connection-process)))
-         (push (cons (plist-get info :vec) (plist-get info :pid)) targets)))
-     tramp-rpc--pty-processes)
+       (when (and (not (tramp-rpc-remote-process-direct-ssh info))
+                  (tramp-rpc-remote-process-pid info)
+                  (equal (tramp-rpc--connection-key
+                          (tramp-rpc-remote-process-vec info))
+                         target-key)
+                  (eq connection-process
+                      (tramp-rpc--connection-transport
+                       (tramp-rpc-remote-process-connection info))))
+         (push (list (tramp-rpc-remote-process-vec info)
+                     (tramp-rpc-remote-process-pid info)
+                     (tramp-rpc-remote-process-pty info))
+               targets)))
+     tramp-rpc--managed-processes)
     (dolist (target targets)
-      (tramp-rpc--best-effort
-        (tramp-rpc--call (car target) "process.kill_pty"
-                         `((pid . ,(cdr target)) (signal . 9)) connection)))))
-
-(defun tramp-rpc--cleanup-pty-processes (&optional vec connection-process remote-cleanup)
-  "Clean up PTY processes for VEC and CONNECTION-PROCESS.
-When REMOTE-CLEANUP is non-nil, request remote PTY termination before local
-state is removed.  Independent direct SSH PTYs survive unexpected RPC
-transport loss; explicit disconnect and global cleanup still remove them."
-  (when (and remote-cleanup vec connection-process
-             (process-live-p connection-process))
-    (when-let* ((connection (tramp-rpc--get-connection vec)))
-      (when (eq connection-process (tramp-rpc-connection-process connection))
-        (tramp-rpc--terminate-pty-processes vec connection-process connection))))
-  (maphash
-   (lambda (local-process info)
-     (when (and (or (null vec)
-                    (equal (tramp-rpc--connection-key (plist-get info :vec))
-                           (tramp-rpc--connection-key vec)))
-                (or (null connection-process)
-                    (eq connection-process (plist-get info :connection-process))))
-       (let* ((connection
-               (and connection-process
-                    (tramp-rpc--process-connection connection-process)))
-              (reason
-               (and connection
-                    (tramp-rpc-connection-cleanup-reason connection)))
-              (preserve-direct
-               (and (plist-get info :direct-ssh)
-                    (memq reason
-                          '(:transport-death :timeout :protocol-error)))))
-         (unless preserve-direct
-           ;; Keep tracking through delete-process so the wrapped sentinel and
-           ;; user's sentinel are not suppressed.  The final remhash is
-           ;; idempotent.
-           (process-put local-process :tramp-rpc-transport-cleanup t)
-           (process-put local-process :tramp-rpc-transport-dead t)
-           (when (process-live-p local-process)
-             (delete-process local-process))
-           (remhash local-process tramp-rpc--pty-processes)))))
-   tramp-rpc--pty-processes))
+      (pcase-let ((`(,tvec ,pid ,pty) target))
+        (tramp-rpc--best-effort
+          (tramp-rpc--call tvec (if pty "process.kill_pty" "process.kill")
+                           `((pid . ,pid) (signal . 9)) connection))))))
 
 (defun tramp-rpc--cleanup-process-write-queues (&optional vec connection-process)
   "Remove write queues for VEC and CONNECTION-PROCESS.
 When CONNECTION-PROCESS is non-nil, remove only that exact connection
 generation.  With VEC nil, remove all queues."
-  (let (stale)
+  (let ((target-key (and vec (tramp-rpc--connection-key vec)))
+        stale)
     (maphash
      (lambda (key queue)
-       (when (and (or (null vec)
-                      (equal (tramp-rpc--connection-key (plist-get queue :vec))
-                             (tramp-rpc--connection-key vec)))
+       (when (and (or (null target-key)
+                      (equal (tramp-rpc--connection-key
+                              (tramp-rpc-write-queue-vec queue))
+                             target-key))
                   (or (null connection-process)
-                      (eq (plist-get queue :connection-process)
+                      (eq (tramp-rpc-write-queue-connection-process queue)
                           connection-process)))
          (push key stale)))
      tramp-rpc--process-write-queues)
     (dolist (key stale)
       (remhash key tramp-rpc--process-write-queues))))
 
-(defun tramp-rpc--terminate-async-processes (vec connection-process connection)
-  "Terminate remote pipe processes for VEC and CONNECTION-PROCESS.
-CONNECTION is the captured transport generation and remains usable after that
-generation has been detached from global connection lookup."
-  (let (targets)
-    (maphash
-     (lambda (_local-process info)
-       (when (and (equal (tramp-rpc--connection-key (plist-get info :vec))
-                         (tramp-rpc--connection-key vec))
-                  (eq connection-process (plist-get info :connection-process)))
-         (push (cons (plist-get info :vec) (plist-get info :pid)) targets)))
-     tramp-rpc--async-processes)
-    (dolist (target targets)
-      (tramp-rpc--best-effort
-        (tramp-rpc--call (car target) "process.kill"
-                         `((pid . ,(cdr target)) (signal . 9)) connection)))))
-
-(defun tramp-rpc--cleanup-async-processes (&optional vec connection-process remote-cleanup)
-  "Clean up async processes for VEC and CONNECTION-PROCESS.
+(defun tramp-rpc--cleanup-managed-processes
+    (&optional vec connection-process remote-cleanup)
+  "Clean up managed pipe and PTY processes for VEC and CONNECTION-PROCESS.
 When REMOTE-CLEANUP is non-nil, request remote process termination while the
-transport is live."
+transport is live.  Independent direct SSH PTYs survive unexpected RPC
+transport loss; explicit disconnect and global cleanup still remove them."
   (when (and remote-cleanup vec connection-process
              (process-live-p connection-process))
     (when-let* ((connection (tramp-rpc--get-connection vec)))
       (when (eq connection-process (tramp-rpc-connection-process connection))
-        (tramp-rpc--terminate-async-processes vec connection-process connection))))
-  (maphash
-   (lambda (local-process info)
-     (when (and (or (null vec)
-                    (equal (tramp-rpc--connection-key (plist-get info :vec))
-                           (tramp-rpc--connection-key vec)))
-                (or (null connection-process)
-                    (eq (plist-get info :connection-process)
-                        connection-process)))
-       (tramp-rpc--cancel-process-timers tramp-rpc--async-processes local-process)
-       (when-let* ((stderr-process (plist-get info :stderr-process)))
-         (when (process-live-p stderr-process)
-           (tramp-rpc--best-effort (delete-process stderr-process))))
-       ;; Keep tracking while delete-process dispatches the wrapped sentinel.
-       (process-put local-process :tramp-rpc-transport-cleanup t)
-       (process-put local-process :tramp-rpc-transport-dead t)
-       (when (process-live-p local-process)
-         (delete-process local-process))
-       (remhash local-process tramp-rpc--async-processes)))
-   tramp-rpc--async-processes)
+        (tramp-rpc--terminate-managed-processes vec connection-process connection))))
+  ;; Snapshot matching processes before mutating the hash tables or running
+  ;; sentinels via `delete-process'.
+  (let* ((target-key (and vec (tramp-rpc--connection-key vec)))
+         (conn (and connection-process
+                    (tramp-rpc--process-connection connection-process)))
+         (reason (and conn (tramp-rpc-connection-cleanup-reason conn)))
+         matches)
+    (maphash
+     (lambda (local-process info)
+       (when (and (or (null target-key)
+                      (equal (tramp-rpc--connection-key
+                              (tramp-rpc-remote-process-vec info))
+                             target-key))
+                  (or (null connection-process)
+                      (eq connection-process
+                          (tramp-rpc--connection-transport
+                           (tramp-rpc-remote-process-connection info)))))
+         (let ((preserve-direct
+                (and (tramp-rpc-remote-process-direct-ssh info)
+                     (memq reason
+                           '(:transport-death :timeout :protocol-error)))))
+           (unless preserve-direct
+             (push (cons local-process info) matches)))))
+     tramp-rpc--managed-processes)
+    (dolist (entry matches)
+      (tramp-rpc--release-managed-process (car entry) (cdr entry))))
   (tramp-rpc--cleanup-process-write-queues vec connection-process))
+
+(defun tramp-rpc--release-managed-process (local-process info)
+  "Delete relay LOCAL-PROCESS and forget its remote state INFO."
+  (tramp-rpc--cancel-process-timers local-process)
+  (when-let* ((stderr-process (tramp-rpc-remote-process-stderr-process info)))
+    (when (process-live-p stderr-process)
+      (tramp-rpc--best-effort (delete-process stderr-process))))
+  ;; Keep tracking while delete-process dispatches the wrapped sentinel.
+  (setf (tramp-rpc-remote-process-transport-cleanup info) t)
+  (when (process-live-p local-process)
+    (delete-process local-process))
+  (tramp-rpc--clear-delivery-state local-process)
+  (tramp-rpc--unindex-managed-process local-process info))
 
 ;; ============================================================================
 ;; Unload support
@@ -1620,32 +1782,30 @@ transport is live."
 
 (defun tramp-rpc-process-unload-function ()
   "Unload function for tramp-rpc-process.
-Cleans up async processes."
-  ;; Clean up all async processes.
-  (tramp-rpc--cleanup-async-processes)
-  ;; Clean up PTY processes.
-  (tramp-rpc--cleanup-pty-processes)
+Cleans up managed pipe and PTY processes."
+  (tramp-rpc--cleanup-managed-processes)
   ;; Return nil to allow normal unload to proceed
   nil)
 
 (defun tramp-rpc--dispatch-process-notification (local-process method params)
   "Apply process notification METHOD with PARAMS to relay LOCAL-PROCESS."
-  (let ((pty (gethash local-process tramp-rpc--pty-processes)))
-    (pcase method
-      ("process.output"
-       (if pty
-           (when-let* ((output (alist-get 'stdout params)))
+  (when-let* ((info (gethash local-process tramp-rpc--managed-processes)))
+    (let ((pty (tramp-rpc-remote-process-pty info)))
+      (pcase method
+        ("process.output"
+         (if pty
+             (when-let* ((output (alist-get 'stdout params)))
+               (tramp-rpc--queue-pty-delivery
+                local-process (tramp-rpc--binary-bytes output)))
+           (tramp-rpc--handle-process-output-notification local-process params)))
+        ("process.exit"
+         (if pty
              (tramp-rpc--queue-pty-delivery
-              local-process (tramp-rpc--binary-bytes output)))
-         (tramp-rpc--handle-process-output-notification local-process params)))
-      ("process.exit"
-       (if pty
-           (tramp-rpc--queue-pty-delivery
-            local-process nil (alist-get 'exit_code params) t
-            (alist-get 'signal params))
-         (tramp-rpc--queue-process-exit
-          local-process (alist-get 'exit_code params)
-          (alist-get 'signal params)))))))
+              local-process nil (alist-get 'exit_code params) t
+              (alist-get 'signal params))
+           (tramp-rpc--queue-process-exit
+            local-process (alist-get 'exit_code params)
+            (alist-get 'signal params))))))))
 
 (defun tramp-rpc--handle-process-notification (process method params)
   "Dispatch process notification METHOD with PARAMS received on PROCESS.
@@ -1654,31 +1814,22 @@ Notifications for a PID whose start is still being registered are kept for
 processes that are already gone."
   (when (member method '("process.output" "process.exit"))
     (let* ((pid (alist-get 'pid params))
-           (local-process
-            (or (tramp-rpc--find-notification-process
-                 tramp-rpc--async-processes process pid)
-                (tramp-rpc--find-notification-process
-                 tramp-rpc--pty-processes process pid))))
+           (local-process (tramp-rpc--find-notification-process process pid)))
       (cond
        (local-process
         (tramp-rpc--dispatch-process-notification local-process method params))
        ((> tramp-rpc--process-starts 0)
-        (setq tramp-rpc--early-process-notifications
-              (append tramp-rpc--early-process-notifications
-                      (list (cl-list* process pid method params)))))))))
+        (push (cl-list* process pid method params)
+              tramp-rpc--early-process-notifications))))))
 
 ;; Relay teardown runs from the transport's generation cleanup: remote
 ;; children are signalled while the transport is still live, local relays
 ;; are removed once it is dead.  Register these internal callbacks even when
 ;; this module is loaded standalone, so relays cannot outlive the transport.
 (add-hook 'tramp-rpc-transport-terminate-functions
-          #'tramp-rpc--terminate-async-processes t)
-(add-hook 'tramp-rpc-transport-terminate-functions
-          #'tramp-rpc--terminate-pty-processes t)
+          #'tramp-rpc--terminate-managed-processes t)
 (add-hook 'tramp-rpc-transport-cleanup-functions
-          #'tramp-rpc--cleanup-async-processes t)
-(add-hook 'tramp-rpc-transport-cleanup-functions
-          #'tramp-rpc--cleanup-pty-processes t)
+          #'tramp-rpc--cleanup-managed-processes t)
 (add-hook 'tramp-rpc-notification-functions
           #'tramp-rpc--handle-process-notification t)
 

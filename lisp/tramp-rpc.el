@@ -2753,12 +2753,10 @@ ARGS contains the original function arguments."
         ;; below, matching `tramp-remote-path' order.
         (let* (;; Like TRAMP's process handlers, pass only the remote-relevant
                ;; environment.  The PATH entry comes from `tramp-remote-path'
-               ;; (or deprecated `tramp-rpc-remote-path').  Shell commands also
-               ;; retain login-shell entries, matching tramp-sh; direnv and
-               ;; dynamic caller variables keep their previous roles and
-               ;; override it.
-               (env (tramp-rpc--process-environment
-                     v localname (equal program shell-file-name)))
+               ;; (or deprecated `tramp-rpc-remote-path'), led by the login
+               ;; shell PATH unless `tramp-rpc-prefer-login-path' is nil;
+               ;; direnv and dynamic caller variables override it.
+               (env (tramp-rpc--process-environment v localname))
                (stdin-content (when (and infile (not (eq infile t)))
                                 (with-temp-buffer
                                   (set-buffer-multibyte nil)
@@ -2885,7 +2883,8 @@ FILE is the file name being handled."
   "Return remote variable `exec-path' using RPC.
 Uses `tramp-remote-path' by default, including its standard placeholders
 `tramp-default-remote-path' and `tramp-own-remote-path'.  A non-nil
-`tramp-rpc-remote-path' overrides it for backward compatibility.
+`tramp-rpc-remote-path' overrides it for backward compatibility.  See
+`tramp-rpc-prefer-login-path' for the login shell PATH.
 Appends the remote working directory as the last element (the equivalent
 of `exec-directory'), matching `tramp-sh-handle-exec-path' behavior.
 Caches the PATH portion per connection."

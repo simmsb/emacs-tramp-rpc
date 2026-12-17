@@ -65,6 +65,29 @@ treated like `tramp-own-remote-path'."
   :group 'tramp-rpc)
 (make-obsolete-variable 'tramp-rpc-remote-path 'tramp-remote-path "0.2.0")
 
+(defcustom tramp-rpc-prefer-login-path t
+  "Whether remote processes search the login shell's PATH.
+When non-nil and the remote PATH specification contains neither
+`tramp-own-remote-path' nor `tramp-rpc-own-remote-path', tramp-rpc
+adds the login shell's PATH just before `tramp-default-remote-path',
+or at the end when that is absent.  Remote processes and variable
+`exec-path' then find what an interactive login shell would find,
+in its order, while directories added in front of the specification
+keep their priority.
+
+This matters on hosts whose shell profiles build the PATH, such as
+NixOS, where Home Manager and per-user profiles live in directories
+that `getconf PATH' does not report.
+
+If the login shell cannot report its PATH, for example because it is
+`nologin', it is not asked again on that connection.
+
+When nil, the specification is used as given, as `tramp-sh' does.  A
+specification which places `tramp-own-remote-path' explicitly is always
+used as given, and a failed probe for it is retried."
+  :type 'boolean
+  :group 'tramp-rpc)
+
 ;; ============================================================================
 ;; Direnv environment caching for process execution
 ;; ============================================================================
@@ -292,38 +315,6 @@ Uses `tramp-remote-path' by default.  A non-nil deprecated
     (when remote-path
       `(("PATH" . ,(mapconcat #'identity remote-path ":"))))))
 
-(defun tramp-rpc--cached-login-path (vec)
-  "Return the login shell PATH directories for VEC, caching the result.
-A failed fetch is not cached."
-  (condition-case nil
-      (let* ((connection (tramp-rpc--ensure-connection vec))
-             (environment (tramp-rpc--environment-state connection))
-             (cached (tramp-rpc-environment-login-path environment)))
-        (if cached
-            (cdr cached)
-          (let ((path (tramp-rpc--fetch-remote-exec-path vec)))
-            (setf (tramp-rpc-environment-login-path environment) (cons t path))
-            path)))
-    (error '())))
-
-(defun tramp-rpc--process-path-environment (vec)
-  "Return the PATH entry used for shell child processes on VEC.
-Configured `tramp-remote-path' entries keep precedence.  Append missing
-entries from the remote login shell PATH so shell commands behave like
-`tramp-sh', whose persistent login shell retains its own PATH."
-  (let ((seen (make-hash-table :test 'equal))
-        path)
-    (dolist (entry (tramp-rpc--cached-remote-path vec))
-      (unless (gethash entry seen)
-        (puthash entry t seen)
-        (push entry path)))
-    (dolist (entry (tramp-rpc--cached-login-path vec))
-      (unless (gethash entry seen)
-        (puthash entry t seen)
-        (push entry path)))
-    (when path
-      `(("PATH" . ,(mapconcat #'identity (nreverse path) ":"))))))
-
 (defvar tramp-remote-process-environment)
 
 (defun tramp-rpc--environment-list-to-alist (environment)
@@ -382,18 +373,15 @@ by `with-environment-variables') are returned as an alist of
         (push (cons (substring elt 0 pos) (substring elt (1+ pos))) env)))
     (nreverse env)))
 
-(defun tramp-rpc--process-environment (vec localname &optional login-path)
+(defun tramp-rpc--process-environment (vec localname)
   "Return the effective child environment for LOCALNAME on VEC.
-The configured remote PATH is the baseline.  When LOGIN-PATH is non-nil,
-append entries from the remote login shell PATH; this matches `tramp-sh' for
-commands run through `shell-file-name'.  Dynamic TRAMP environment,
-EMACSCLIENT_TRAMP, direnv, and caller overrides are merged in that order, so
-later and more specific values replace earlier ones."
+The remote PATH from `tramp-rpc--cached-remote-path' is the baseline.
+Dynamic TRAMP environment, EMACSCLIENT_TRAMP, direnv, and caller overrides
+are merged in that order, so later and more specific values replace
+earlier ones."
   (tramp-rpc--ensure-inside-emacs-env
    (tramp-rpc--merge-environments
-    (if login-path
-        (tramp-rpc--process-path-environment vec)
-      (tramp-rpc--remote-path-environment vec))
+    (tramp-rpc--remote-path-environment vec)
     (tramp-rpc--tramp-remote-process-environment)
     (tramp-rpc--emacsclient-tramp-environment vec)
     (tramp-rpc--get-direnv-environment vec localname)
@@ -405,14 +393,28 @@ later and more specific values replace earlier ones."
 
 (defun tramp-rpc--effective-remote-path-spec (vec)
   "Return the remote PATH specification used by tramp-rpc on VEC.
-Connection-local values are honored, matching `tramp-get-remote-path'."
+Connection-local values are honored, matching `tramp-get-remote-path'.
+See `tramp-rpc-prefer-login-path' for when the login shell PATH is
+added in front."
   (with-suppressed-warnings ((obsolete tramp-rpc-remote-path))
-    (condition-case nil
-        (let ((default-directory (tramp-make-tramp-file-name vec "/")))
-          (with-connection-local-variables
-           (copy-tree (or tramp-rpc-remote-path tramp-remote-path))))
-      (error
-       (copy-tree (or tramp-rpc-remote-path tramp-remote-path))))))
+    (let ((spec
+           (condition-case nil
+               (let ((default-directory (tramp-make-tramp-file-name vec "/")))
+                 (with-connection-local-variables
+                  (list (copy-tree (or tramp-rpc-remote-path tramp-remote-path))
+                        tramp-rpc-prefer-login-path)))
+             (error
+              (list (copy-tree (or tramp-rpc-remote-path tramp-remote-path))
+                    tramp-rpc-prefer-login-path)))))
+      (pcase-let ((`(,entries ,prefer-login) spec))
+        (if (or (not prefer-login)
+                (memq 'tramp-own-remote-path entries)
+                (memq 'tramp-rpc-own-remote-path entries))
+            entries
+          (let ((tail (memq 'tramp-default-remote-path entries)))
+            (append (butlast entries (length tail))
+                    (list 'tramp-rpc--implicit-login-path)
+                    tail)))))))
 
 (defun tramp-rpc--append-path-entries (entries result)
   "Append string ENTRIES to RESULT, preserving order and removing duplicates."
@@ -473,7 +475,9 @@ A non-nil deprecated `tramp-rpc-remote-path' overrides
 entries are removed.
 When ENVIRONMENT is provided and `tramp-own-remote-path' fetches the login
 shell PATH, also populate ENVIRONMENT's `login-path' slot so subsequent
-shell commands do not probe it a second time.
+shell commands do not probe it a second time.  The entry added by
+`tramp-rpc-prefer-login-path' also fetches it, but caches a failure as
+an empty PATH instead of retrying.
 Return (DIRECTORIES . COMPLETE), with COMPLETE non-nil if every fetch
 succeeds."
   (let ((own-path nil)
@@ -499,7 +503,8 @@ succeeds."
                       (tramp-rpc--fetch-default-remote-path vec)
                     (error (setq complete nil) '("/bin" "/usr/bin")))))
           (add-entries default-path))
-         ((memq entry '(tramp-own-remote-path tramp-rpc-own-remote-path))
+         ((memq entry '(tramp-own-remote-path tramp-rpc-own-remote-path
+                                              tramp-rpc--implicit-login-path))
           (unless own-path-fetched
             (setq own-path-fetched t)
             (let ((cached (and environment
@@ -513,8 +518,16 @@ succeeds."
                         (setf (tramp-rpc-environment-login-path environment)
                               (cons t own-path))))
                   (error
-                   (setq complete nil
-                         own-path '()))))))
+                   (setq own-path '())
+                   (if (not (eq entry 'tramp-rpc--implicit-login-path))
+                       (setq complete nil)
+                     ;; The user did not ask for this probe.  A login
+                     ;; shell that cannot report its PATH should not
+                     ;; delay every later process on this connection.
+                     (tramp-rpc--debug "Login shell PATH unavailable")
+                     (when environment
+                       (setf (tramp-rpc-environment-login-path environment)
+                             (cons t '())))))))))
           (add-entries own-path))
          ((stringp entry)
           (add-entries (list entry)))

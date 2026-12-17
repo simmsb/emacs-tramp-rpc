@@ -18,6 +18,7 @@
 (ert-deftest tramp-rpc-mock-test-environment-cold-path-is-cached ()
   "A PATH probe which opens the connection is cached on that generation."
   (let ((vec (tramp-dissect-file-name "/rpc:environment-cold:/"))
+        (tramp-rpc-prefer-login-path nil)
         (tramp-rpc-remote-path '("/usr/bin"))
         (connects 0)
         (batches 0))
@@ -43,6 +44,7 @@
   "Late PATH replies cannot populate reset state or a successor's cache."
   (dolist (transition '(replace reset))
     (let ((vec (tramp-dissect-file-name "/rpc:environment-path:/"))
+          (tramp-rpc-prefer-login-path nil)
           (tramp-rpc-remote-path '("/old"))
           (batches 0))
       (tramp-rpc-mock-test--with-environment-connection vec
@@ -94,6 +96,7 @@
 (ert-deftest tramp-rpc-mock-test-environment-direnv-clear-preserves-other-probes ()
   "Clearing direnv retains cached PATH and login-shell probes."
   (let ((vec (tramp-dissect-file-name "/rpc:environment-partial:/"))
+        (tramp-rpc-prefer-login-path nil)
         (tramp-rpc-remote-path '("/usr/bin"))
         (tramp-rpc-use-direnv t)
         (batches 0)
@@ -203,7 +206,7 @@
 
 (ert-deftest tramp-rpc-mock-test-environment-login-path-retries-failed-shell-probes ()
   "Nonzero, markerless and truncated replies must not become cached PATHs."
-  (dolist (accessor '(tramp-rpc--cached-login-path tramp-rpc--cached-remote-path))
+  (progn
     (dolist (failure '(nonzero missing-marker truncated))
       (let ((vec (tramp-dissect-file-name "/rpc:environment-login-retry:/"))
             (tramp-rpc-remote-path '(tramp-own-remote-path "/bin"))
@@ -226,18 +229,14 @@
                     ((symbol-function 'tramp-rpc--call-batch)
                      (lambda (_vec requests)
                        (make-list (length requests) '((type . "directory"))))))
-            (should (equal (funcall accessor vec)
-                           (when (eq accessor 'tramp-rpc--cached-remote-path) '("/bin"))))
+            (should (equal (tramp-rpc--cached-remote-path vec) '("/bin")))
             (dotimes (_ 2)
-              (should (equal (funcall accessor vec)
-                             (if (eq accessor 'tramp-rpc--cached-remote-path)
-                                 '("/project/bin" "/bin")
-                               '("/project/bin")))))
+              (should (equal (tramp-rpc--cached-remote-path vec) '("/project/bin" "/bin"))))
             (should (= calls 2))))))))
 
 (ert-deftest tramp-rpc-mock-test-environment-empty-login-path-is-cached ()
   "A successfully empty login PATH is not confused with probe failure."
-  (dolist (accessor '(tramp-rpc--cached-login-path tramp-rpc--cached-remote-path))
+  (progn
     (let ((vec (tramp-dissect-file-name "/rpc:environment-login-empty:/"))
           (tramp-rpc-remote-path '(tramp-own-remote-path))
           (calls 0))
@@ -252,7 +251,7 @@
                        `((exit_code . 0)
                          (stdout . ,(concat (match-string 1 command) "\n\n")))))))
           (dotimes (_ 2)
-            (should-not (funcall accessor vec)))
+            (should-not (tramp-rpc--cached-remote-path vec)))
           (should (= calls 1)))))))
 
 (ert-deftest tramp-rpc-mock-test-environment-reset-rejects-pending-system-info ()

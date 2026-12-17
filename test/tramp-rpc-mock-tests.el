@@ -8364,6 +8364,7 @@ discard it for being unreadable."
 (ert-deftest tramp-rpc-mock-test-remote-path-drops-missing-dirs-in-one-batch ()
   "Candidate PATH directories are checked with a single batch request."
   (let ((tramp-rpc-remote-path nil)
+        (tramp-rpc-prefer-login-path nil)
         (tramp-remote-path '("/bin" "/missing" "/file" "/usr/bin"))
         (vec (make-tramp-file-name :method "rpc" :host "host" :localname "/"))
         (batches 0))
@@ -8384,6 +8385,7 @@ discard it for being unreadable."
 (ert-deftest tramp-rpc-mock-test-remote-path-keeps-dirs-when-check-fails ()
   "A failed directory check keeps every candidate and is not cached."
   (let ((tramp-rpc-remote-path nil)
+        (tramp-rpc-prefer-login-path nil)
         (tramp-remote-path '("/bin" "/missing"))
         (vec (make-tramp-file-name :method "rpc" :host "host" :localname "/"))
         (batches 0))
@@ -8431,6 +8433,7 @@ discard it for being unreadable."
   "Recompute a degraded remote PATH instead of caching it."
   (let ((vec (make-tramp-file-name :method "rpc" :host "host" :user "user"
                                    :localname "/"))
+        (tramp-rpc-prefer-login-path nil)
         (tramp-rpc-remote-path '("/usr/bin"))
         (batches 0))
     (tramp-rpc-mock-test--with-environment-connection vec
@@ -8443,66 +8446,152 @@ discard it for being unreadable."
           (should (equal (tramp-rpc--cached-remote-path vec) '("/usr/bin"))))
         (should (= batches 2))))))
 
-(ert-deftest tramp-rpc-mock-test-login-path-not-cached-after-failure ()
-  "Do not cache a failed login-shell PATH fetch as an empty PATH."
-  (let ((vec (make-tramp-file-name :method "rpc" :host "host" :user "user"
-                                   :localname "/"))
-        (fetched nil))
-    (tramp-rpc-mock-test--with-environment-connection vec
-      (cl-letf (((symbol-function 'tramp-rpc--fetch-remote-exec-path)
-                 (lambda (_vec)
-                   (if fetched
-                       '("/home/user/bin")
-                     (setq fetched t)
-                     (signal 'remote-file-error '("RPC transport disconnected"))))))
-        (should-not (tramp-rpc--cached-login-path vec))
-        (should (equal (tramp-rpc--cached-login-path vec)
-                       '("/home/user/bin")))))))
+;; On NixOS, `getconf PATH' names only the system profile; Home Manager and
+;; per-user profiles appear only in the PATH a login shell builds.
+(defconst tramp-rpc-mock-test--nixos-login-path
+  '("/home/user/.nix-profile/bin" "/etc/profiles/per-user/user/bin"
+    "/run/current-system/sw/bin"))
 
-(ert-deftest tramp-rpc-mock-test-login-path-cache-survives-connection-start ()
-  "Login PATH is reused within a live connection generation."
-  (let ((vec (make-tramp-file-name :method "rpc" :host "host" :user "user"
-                                   :localname "/"))
-        (fetches 0))
-    (tramp-rpc-mock-test--with-environment-connection vec
-      (cl-letf (((symbol-function 'tramp-rpc--fetch-remote-exec-path)
-                 (lambda (_vec)
-                   (cl-incf fetches)
-                   '("/home/user/.local/bin" "/usr/bin"))))
-        (should (equal (tramp-rpc--cached-login-path vec)
-                       '("/home/user/.local/bin" "/usr/bin")))
-        (should (equal (tramp-rpc--cached-login-path vec)
-                       '("/home/user/.local/bin" "/usr/bin")))
-        (should (= fetches 1))))))
+(defmacro tramp-rpc-mock-test--with-nixos-path (vec &rest body)
+  "Run BODY with VEC connected to a mocked NixOS host.
+Every candidate directory exists.  Bind `login-probes' to count login
+shell PATH probes."
+  (declare (indent 1) (debug t))
+  `(tramp-rpc-mock-test--with-environment-connection ,vec
+     (let ((login-probes 0))
+       (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                  (lambda (_vec requests)
+                    (make-list (length requests) '((type . "directory")))))
+                 ((symbol-function 'tramp-rpc--fetch-default-remote-path)
+                  (lambda (_vec)
+                    '("/run/current-system/sw/bin" "/bin" "/usr/bin")))
+                 ((symbol-function 'tramp-rpc--fetch-remote-exec-path)
+                  (lambda (_vec)
+                    (cl-incf login-probes)
+                    tramp-rpc-mock-test--nixos-login-path)))
+         ,@body))))
 
-(ert-deftest tramp-rpc-mock-test-shell-process-appends-login-path ()
-  "Shell commands must retain login PATH entries like `tramp-sh'."
-  (let ((default-directory "/rpc:user@host:/work/")
-        (shell-file-name "/bin/bash")
-        captured-params)
-    (cl-letf (((symbol-function 'tramp-rpc--cached-remote-path)
-               (lambda (_vec) '("/usr/bin" "/bin")))
-              ((symbol-function 'tramp-rpc--cached-login-path)
-               (lambda (_vec) '("/home/user/.local/bin" "/usr/bin")))
-              ((symbol-function 'tramp-rpc--get-direnv-environment)
-               #'ignore)
-              ((symbol-function 'tramp-rpc--caller-environment)
-               #'ignore)
-              ((symbol-function 'tramp-rpc-magit--process-cache-lookup)
-               #'ignore)
-              ((symbol-function 'tramp-rpc--decode-output)
-               (lambda (output) output))
-              ((symbol-function 'tramp-rpc--call)
-               (lambda (_vec method params)
-                 (should (equal method "process.run"))
-                 (setq captured-params params)
-                 '((exit_code . 0) (stdout . "") (stderr . "")))))
-      (should (= (tramp-rpc-handle-process-file
-                  shell-file-name nil nil nil "-c" "docker ps")
-                 0))
-      (should (equal (alist-get 'cmd captured-params) "/bin/bash"))
-      (should (equal (assoc "PATH" (alist-get 'env captured-params))
-                     '("PATH" . "/usr/bin:/bin:/home/user/.local/bin"))))))
+(ert-deftest tramp-rpc-mock-test-remote-path-leads-with-login-path ()
+  "The login shell PATH leads a specification that does not place it."
+  (let ((tramp-rpc-remote-path nil)
+        (tramp-rpc-prefer-login-path t)
+        (tramp-remote-path '(tramp-default-remote-path "/usr/bin" "/opt/bin"))
+        (vec (make-tramp-file-name :method "rpc" :host "nixos" :user "user"
+                                   :localname "/")))
+    (tramp-rpc-mock-test--with-nixos-path vec
+      (dotimes (_ 2)
+        (should (equal (tramp-rpc--cached-remote-path vec)
+                       '("/home/user/.nix-profile/bin"
+                         "/etc/profiles/per-user/user/bin"
+                         "/run/current-system/sw/bin"
+                         "/bin" "/usr/bin" "/opt/bin"))))
+      (should (= login-probes 1)))))
+
+(ert-deftest tramp-rpc-mock-test-remote-path-login-path-follows-user-entries ()
+  "Directories added in front of the specification keep their priority.
+Without `tramp-default-remote-path', the login PATH goes last."
+  (let ((tramp-rpc-remote-path nil)
+        (tramp-rpc-prefer-login-path t)
+        (vec (make-tramp-file-name :method "rpc" :host "nixos" :user "user"
+                                   :localname "/")))
+    (pcase-dolist (`(,spec . ,expected)
+                   `((("/my/bin" tramp-default-remote-path)
+                      "/my/bin" ,@tramp-rpc-mock-test--nixos-login-path
+                      "/bin" "/usr/bin")
+                     (("/my/bin" "/opt/bin")
+                      "/my/bin" "/opt/bin" ,@tramp-rpc-mock-test--nixos-login-path)))
+      (let ((tramp-remote-path spec))
+        (tramp-rpc-mock-test--with-nixos-path vec
+          (should (equal (tramp-rpc--cached-remote-path vec) expected)))))))
+
+(ert-deftest tramp-rpc-mock-test-remote-path-implicit-login-failure-not-retried ()
+  "A login shell that cannot report its PATH is asked once per connection."
+  (dolist (failure '(nonzero transport))
+    (let ((tramp-rpc-remote-path nil)
+          (tramp-rpc-prefer-login-path t)
+          (tramp-remote-path '(tramp-default-remote-path))
+          (vec (make-tramp-file-name :method "rpc" :host "nologin" :user "svc"
+                                     :localname "/"))
+          (calls 0))
+      (tramp-rpc-mock-test--with-environment-connection vec
+        (tramp-rpc--cache-system-info vec '((shell . "/usr/sbin/nologin")))
+        (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                   (lambda (_vec requests)
+                     (make-list (length requests) '((type . "directory")))))
+                  ((symbol-function 'tramp-rpc--fetch-default-remote-path)
+                   (lambda (_vec) '("/bin" "/usr/bin")))
+                  ((symbol-function 'tramp-rpc--call)
+                   (lambda (_vec method _params &rest _)
+                     (should (equal method "process.run"))
+                     (cl-incf calls)
+                     (if (eq failure 'nonzero)
+                         '((exit_code . 1) (stdout . "This account is not available\n"))
+                       (signal 'remote-file-error
+                               '("Timeout waiting for RPC response"))))))
+          (dotimes (_ 3)
+            (should (equal (tramp-rpc--cached-remote-path vec)
+                           '("/bin" "/usr/bin"))))
+          (should (= calls 1)))))))
+
+(ert-deftest tramp-rpc-mock-test-remote-path-keeps-explicit-login-position ()
+  "An explicitly placed `tramp-own-remote-path' keeps its position."
+  (let ((tramp-rpc-remote-path nil)
+        (tramp-rpc-prefer-login-path t)
+        (tramp-remote-path '("/opt/bin" tramp-own-remote-path))
+        (vec (make-tramp-file-name :method "rpc" :host "nixos" :user "user"
+                                   :localname "/")))
+    (tramp-rpc-mock-test--with-nixos-path vec
+      (should (equal (tramp-rpc--cached-remote-path vec)
+                     (cons "/opt/bin" tramp-rpc-mock-test--nixos-login-path))))))
+
+(ert-deftest tramp-rpc-mock-test-remote-path-without-login-preference ()
+  "With `tramp-rpc-prefer-login-path' nil, the specification is used as given."
+  (let ((tramp-rpc-remote-path nil)
+        (tramp-rpc-prefer-login-path nil)
+        (tramp-remote-path '(tramp-default-remote-path "/opt/bin"))
+        (vec (make-tramp-file-name :method "rpc" :host "nixos" :user "user"
+                                   :localname "/")))
+    (tramp-rpc-mock-test--with-nixos-path vec
+      (should (equal (tramp-rpc--cached-remote-path vec)
+                     '("/run/current-system/sw/bin" "/bin" "/usr/bin" "/opt/bin")))
+      (should (= login-probes 0)))))
+
+(ert-deftest tramp-rpc-mock-test-process-consumers-use-login-path ()
+  "`process-file', `make-process' and `exec-path' all see the login PATH."
+  (let* ((default-directory "/rpc:user@nixos:/work/")
+         (vec (tramp-dissect-file-name default-directory))
+         (tramp-rpc-remote-path nil)
+         (tramp-rpc-prefer-login-path t)
+         (tramp-rpc-use-direnv nil)
+         (tramp-remote-path '(tramp-default-remote-path))
+         (expected (mapconcat #'identity
+                              (append tramp-rpc-mock-test--nixos-login-path
+                                      '("/bin" "/usr/bin"))
+                              ":"))
+         captured-params)
+    (tramp-rpc-mock-test--with-nixos-path vec
+      (cl-letf (((symbol-function 'tramp-rpc--caller-environment) #'ignore)
+                ((symbol-function 'tramp-rpc-magit--process-cache-lookup)
+                 #'ignore)
+                ((symbol-function 'tramp-rpc--decode-output)
+                 (lambda (output) output))
+                ((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec method params &rest _)
+                   (should (equal method "process.run"))
+                   (setq captured-params params)
+                   '((exit_code . 0) (stdout . "") (stderr . "")))))
+        (should (= (tramp-rpc-handle-process-file "git" nil nil nil "status") 0))
+        (should (equal (alist-get 'cmd captured-params) "git"))
+        (should (equal (cdr (assoc "PATH" (alist-get 'env captured-params)))
+                       expected))
+        ;; `make-process' builds its environment the same way.
+        (should (equal (cdr (assoc "PATH" (tramp-rpc--process-environment
+                                           vec "/work/")))
+                       expected))
+        (should (equal (tramp-rpc-handle-exec-path)
+                       (append tramp-rpc-mock-test--nixos-login-path
+                               '("/bin" "/usr/bin" "/work/"))))
+        (should (= login-probes 1))))))
 
 (ert-deftest tramp-rpc-mock-test-magit-prefetch-uses-process-environment ()
   "Magit prefetch must use the same effective environment as `process-file'."
